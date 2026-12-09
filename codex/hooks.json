@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "test ! -r \"$HOME/.agents/skills/adhd-bro/SKILL.md\" || cat \"$HOME/.agents/skills/adhd-bro/SKILL.md\"",
+            "statusMessage": "loading adhd-bro"
+          }
+        ]
+      }
+    ]
+  }
+}

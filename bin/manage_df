@@ -27,6 +27,7 @@ PACKAGES = {
     "bin": Path.home() / ".local" / "bin",
     "agents": Path.home() / ".agents",
     "claude": Path.home() / ".claude",
+    "codex": Path.home() / ".codex",
 }
 
 STOW_FLAGS = ("--no-folding",)
