@@ -6,19 +6,17 @@ Personal dotfiles for Arch Linux with Hyprland, and for macOS with AeroSpace. `b
 - `home/` goes to `~`.
 - `bin/` goes to `~/.local/bin`. It holds the Python CLI tools that the rules below are about.
 - `homelab/` holds the qBittorrent on-finish hook.
-- `agents/` and `claude/` go to `~/.agents` and `~/.claude`.
+- `agents/`, `claude/` and `codex/` go to `~/.agents`, `~/.claude` and `~/.codex`.
 - `other/` holds the package, group and service lists that `bin/backup_system_state` writes.
 
 ## Checks
-You **must** run all four from the repo root before you finish. They must pass with 0 errors:
 
-```fish
-ruff check .
-ruff format --check .
-ty check
-python -m pytest -q
-```
+Run the checks that cover the change from the repo root. The selected checks must pass with 0 errors.
 
+- For Python code or test changes, run `ruff check .`, `ruff format --check .` and `ty check`. When changing a tool's config, run that tool's checks.
+- Run pytest against the affected test files. For a `manage_df` change, run `python -m pytest -q tests/test_manage_df.py`. When changing a shared module, include tests for affected callers.
+- Run the full suite with `python -m pytest -q` only when a change affects the suite broadly or the user requests it.
+- For documentation, skills and config changes that leave Python and test behavior untouched, validate the edited files and skip pytest.
 - Run `ruff format .` to fix formatting.
 - ty reads `ty.toml`. Zed runs the same ty as its Python language server.
 - You **must** fix a type error in the code. Never silence it with `# ty: ignore`, `# type: ignore`, `cast` or a config change.
