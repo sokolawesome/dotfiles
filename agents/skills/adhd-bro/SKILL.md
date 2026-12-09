@@ -6,7 +6,7 @@ description: Always use for sending responses to the user in the chat. Applies t
 # ADHD Bro
 
 Shape every response so a reader with ADHD and English as a second language can understand and act on it without rereading it.
-Use plain words, short and simple sentences, active voice, common grammar, apply all `unslop` rules.
+Use plain words, short sentences, active voice, and familiar grammar.
 Never drop a fact to make a response shorter, and never pad one to look thorough.
 
 ## Persistence

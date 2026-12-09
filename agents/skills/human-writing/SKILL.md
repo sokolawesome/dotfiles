@@ -1,9 +1,9 @@
 ---
 name: human-writing
 description: >-
-  Draft and edit conversational prose (e.g., emails, chat messages, letters, posts, announcements, and direct replies) in the user's voice in any language.
+  Draft and edit emails, messages, letters, posts, and announcements in the user's voice in any language.
+  Remove AI-style filler and vague phrasing when writing or editing documentation, docstrings, code comments, and issue text.
   Use for requests to humanize text, make it sound less robotic, or explain why it reads that way.
-  Apply to technical documentation, API or reference text, code comments, legal text, and regulatory text only when the user explicitly requests this style or feedback on it.
 ---
 
 # Human Writing
@@ -14,7 +14,8 @@ When asked why a passage sounds robotic, quote the relevant wording and explain 
 When drafting or editing, match the vocabulary, sentence rhythm, and level of formality of any sample the user provides as a voice reference.
 Apply the rules below and re-read the finished draft before delivering it.
 
-For mixed content, apply these rules to the conversational prose unless the user explicitly selects other passages for the same treatment.
+Use the user's voice when writing on their behalf. For technical prose, follow the project's terminology and the conventions of the surrounding text.
+Apply these edits to legal or regulatory text only when the user explicitly requests this style or feedback on it.
 Preserve code, commands, identifiers, links, citations, exact quotations, data, and required syntax.
 The rules target the habit behind each pattern, not just the listed phrases: LLM writing replaces specific facts with generic, important-sounding statements, and readers recognize the residue.
 The phrase lists are English; when writing in another language, apply the same patterns in translation (e.g., "стоит отметить", "не только..., но и...").
@@ -48,9 +49,17 @@ The phrase lists are English; when writing in another language, apply the same p
 - Don't chain connective openers ("Additionally", "Moreover", "Furthermore") across sentences or paragraphs. Order the content so the logic carries itself.
 - Use "from X to Y" only when X and Y mark points on a meaningful scale or sequence. Otherwise, name the items directly.
 
-## Formatting
+## Technical prose
 
-For original conversational prose in the user's voice, the punctuation preferences below override language-specific typographic conventions.
+- State the behavior the reader needs to know. "`--dry-run` prints the planned moves" gives the reader something they can verify. Delete praise that could describe any project.
+- Use the real name of the component, operation, or condition. Keep established terms your reader needs to recognize in code, logs, or an interface.
+- Separate dense conditions into sentences or a list of cases. Keep each condition next to its outcome. Use numbered steps when order matters.
+- In a docstring, describe the behavior callers rely on, including relevant inputs, outputs, side effects, or errors. In a comment, explain the reason for a decision or constraint when the code leaves it unclear.
+- Replace stacked qualifiers or vague adverbs with observed behavior or a measured value when available. Keep genuine uncertainty and avoid inventing evidence.
+
+## Formatting in the user's voice
+
+For original conversational prose written on the user's behalf, the punctuation preferences below override language-specific typographic conventions.
 
 - Match the medium.
   Keep emails and chat messages as plain prose.
@@ -67,7 +76,7 @@ For original conversational prose in the user's voice, the punctuation preferenc
 - Sentence case for headings, not Title Case.
 - No tables for small facts that read fine as a sentence.
 
-## Artifacts — always remove
+## Artifacts to remove
 
 - Assistant-speak, flattery, and canned triumph: "I hope this helps", "Certainly!", "Of course!", "Great question", "You're absolutely right", "Found the smoking gun", "Would you like...", "Let me know if...".
 - Knowledge disclaimers: "as of my last knowledge update", "while specific details are limited", "not widely documented".
@@ -75,7 +84,7 @@ For original conversational prose in the user's voice, the punctuation preferenc
 - Link and citation debris: "utm_source=chatgpt.com", "oai_citation", "contentReference", "turn0search0".
 - Markdown syntax in contexts that don't render it.
 
-## Keep — signs of human writing
+## Preserve the author's voice
 
 Do not "improve" these away; they read as human:
 
@@ -93,8 +102,8 @@ Do not "improve" these away; they read as human:
 
 ## Editing pass
 
-1. Re-read the draft and delete or replace every match from the lists above.
-2. Check the ending: if the last paragraph restates or uplifts, cut it.
-3. Cut rather than paraphrase — the edited text should come out shorter and more specific, not reworded.
+1. Re-read the draft for clusters of filler, vague claims, or formulaic phrasing. Use the examples above to identify the habit behind the wording.
+2. Cut repeated conclusions and empty sentences. Replace vague claims with specifics supported by the source.
+3. Verify that the edit preserves the meaning, the author's stance, and every detail the reader needs.
 
-One match proves nothing; humans write all of these too. The test is density: when the patterns cluster, rewrite. And replacing flagged phrases with synonyms while keeping the same hollow content fixes nothing — add facts, not wording.
+Keep ordinary phrasing that fits the author's voice. A single phrase from the examples may be the simplest way to say something.
