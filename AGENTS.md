@@ -1,13 +1,12 @@
 # AGENTS.md
 
-Personal dotfiles for Arch Linux with Hyprland, and for macOS with AeroSpace. `bin/manage_df` links each top-level directory into place with GNU stow.
+Personal dotfiles for Arch WSL, macOS and an Arch homelab. `bin/manage_df --profile <name>` reads `profiles/<name>.toml` and uses GNU Stow to link the selected packages. Later runs use the saved profile by default. Each package under `packages/` targets `~`.
 
-- `config/` goes to `~/.config`.
-- `home/` goes to `~`.
-- `bin/` goes to `~/.local/bin`. It holds the Python CLI tools that the rules below are about.
+- `bin/` goes to `~/.local/bin` when selected. It holds the Python CLI tools that the rules below are about.
 - `homelab/` holds the qBittorrent on-finish hook.
-- `agents/`, `claude/` and `codex/` go to `~/.agents`, `~/.claude` and `~/.codex`.
-- `other/` holds the package, group and service lists that `bin/backup_system_state` writes.
+- `packages/agents` owns the canonical shared skills. Select it with `packages/codex` so the session-start hook can load `adhd-bro`. Keep app-specific files in the `claude`, `codex` and `opencode` packages.
+- `archive/arch-desktop/` holds settings from the retired Hyprland desktop.
+- `inventory/<machine-id>/` holds the lists that `bin/backup_system_state` writes. `manual/` holds files installed or imported by hand.
 
 ## Checks
 
@@ -29,7 +28,7 @@ Run the checks that cover the change from the repo root. The selected checks mus
 - Follow the existing script shape: `build_parser()` with `RichHelpFormatter`, `main(argv: list[str] | None = None) -> int`, and `run_cli(main)` under `if __name__ == "__main__"`.
 - Write user-facing text in lowercase.
 - You **must** use only the standard library, `rich`, `rich-argparse` and `prompt_toolkit`. Never use pip, uv or a virtualenv.
-- Add a fish completion for every new script in `config/fish/completions/<name>.fish`, in the same shape as the existing ones.
+- Add a fish completion for every new script in `packages/fish/.config/fish/completions/<name>.fish`, in the same shape as the existing ones.
 
 ## Tests
 - Test a script in `tests/test_<name>.py`, loading it with `load_module("<name>")` from `conftest.py`.

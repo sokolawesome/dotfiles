@@ -2,8 +2,12 @@
 """Save installed packages, user groups and enabled services into the dotfiles repo."""
 
 import argparse
+import fcntl
 import os
+import re
+import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -25,6 +29,7 @@ class Outcome(Enum):
     CREATED = "created"
     UPDATED = "updated"
     UNCHANGED = "unchanged"
+    UNAVAILABLE = "unavailable"
     FAILED = "failed"
 
 
@@ -32,11 +37,24 @@ class BackupError(Exception):
     pass
 
 
+ID_FILE = Path(".config/manage_df/machine-id")
+MACHINE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+NO_SYSTEMD_BUS = (
+    "system has not been booted with systemd",
+    "failed to connect to bus",
+    "failed to connect to system bus",
+    "failed to connect to user bus",
+    "failed to connect to system scope bus",
+    "failed to connect to user scope bus",
+)
+
+
 @dataclass(frozen=True)
 class Artifact:
     label: str
     target: Path
-    content: str
+    content: str = ""
+    unavailable: str = ""
 
 
 @dataclass(frozen=True)
@@ -47,12 +65,24 @@ class Result:
     reason: str = ""
 
 
-def run_text(command: list[str]) -> str:
+def run_text(command: list[str], *, allow_empty_query: bool = False) -> str:
     label = " ".join(command)
     try:
-        finished = subprocess.run(command, capture_output=True, text=True, check=False)
-    except FileNotFoundError as error:
+        finished = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except OSError as error:
         raise BackupError(f"{label}: {error}") from error
+    if (
+        allow_empty_query
+        and finished.returncode == 1
+        and not (finished.stdout or finished.stderr)
+    ):
+        return ""
     if finished.returncode != 0:
         detail = finished.stderr.strip().splitlines()
         reason = detail[0] if detail else f"exit {finished.returncode}"
@@ -62,29 +92,31 @@ def run_text(command: list[str]) -> str:
 
 def installed_packages(foreign: bool) -> list[str]:
     origin = "-Qqem" if foreign else "-Qqen"
-    return sorted(run_text(["pacman", origin]).split())
+    return sorted(run_text(["pacman", origin], allow_empty_query=True).split())
 
 
 def user_groups() -> list[str]:
     return sorted(run_text(["groups"]).split())
 
 
-def unit_files(system_scope: bool) -> list[str]:
-    command = ["systemctl"]
-    if not system_scope:
-        command.append("--user")
-    command += ["list-unit-files", "--state=enabled", "--no-pager", "--no-legend"]
-    return [line.split()[0] for line in run_text(command).splitlines() if line.strip()]
-
-
-def enabled_services() -> list[str]:
-    return [
-        "# system services",
-        *unit_files(system_scope=True),
-        "",
-        "# user services",
-        *unit_files(system_scope=False),
-    ]
+def services(target: Path, scope: str, systemctl: bool) -> Artifact:
+    label = f"enabled {scope} services"
+    path = target / f"{scope}-services.txt"
+    if not systemctl:
+        return Artifact(label, path, unavailable="systemctl not found")
+    command = ["systemctl"] if scope == "system" else ["systemctl", "--user"]
+    try:
+        run_text([*command, "show", "--property=Version", "--value"])
+    except BackupError as error:
+        if any(reason in str(error).lower() for reason in NO_SYSTEMD_BUS):
+            return Artifact(label, path, unavailable=str(error))
+        raise
+    output = run_text(
+        [*command, "list-unit-files", "--state=enabled", "--no-pager", "--no-legend"],
+        allow_empty_query=True,
+    )
+    units = sorted(line.split()[0] for line in output.splitlines() if line.strip())
+    return Artifact(label, path, as_lines(units))
 
 
 def as_lines(items: list[str]) -> str:
@@ -92,25 +124,44 @@ def as_lines(items: list[str]) -> str:
 
 
 def collect(target: Path) -> list[Artifact]:
-    other = target / "other"
+    pacman = shutil.which("pacman") is not None
+    systemctl = shutil.which("systemctl") is not None
     return [
         Artifact(
             "pacman packages",
-            other / "pacman-packages.txt",
-            as_lines(installed_packages(foreign=False)),
+            target / "pacman-packages.txt",
+            as_lines(installed_packages(foreign=False)) if pacman else "",
+            unavailable="" if pacman else "pacman not found",
         ),
         Artifact(
-            "aur packages",
-            other / "yay-packages.txt",
-            as_lines(installed_packages(foreign=True)),
+            "foreign packages",
+            target / "yay-packages.txt",
+            as_lines(installed_packages(foreign=True)) if pacman else "",
+            unavailable="" if pacman else "pacman not found",
         ),
-        Artifact("user groups", other / "user-groups.txt", as_lines(user_groups())),
-        Artifact(
-            "enabled services",
-            other / "enabled-services.txt",
-            as_lines(enabled_services()),
-        ),
+        Artifact("user groups", target / "user-groups.txt", as_lines(user_groups())),
+        services(target, "system", systemctl),
+        services(target, "user", systemctl),
     ]
+
+
+def inventory_path(source: Path, machine: str | None) -> Path:
+    if machine is None:
+        local = Path.home() / ID_FILE
+        try:
+            machine = local.read_text().strip()
+        except FileNotFoundError as error:
+            raise BackupError(
+                f"choose a machine id with --machine or in {local}"
+            ) from error
+    if not MACHINE_ID.fullmatch(machine) or machine.casefold() == "legacy":
+        raise BackupError(f"invalid machine id: {machine!r}")
+    inventory = source / "inventory"
+    target = inventory / machine
+    for directory in (inventory, target):
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise BackupError(f"expected a real inventory directory at {directory}")
+    return target
 
 
 def changed_lines(new: str, old: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -121,33 +172,40 @@ def changed_lines(new: str, old: str) -> tuple[tuple[str, ...], tuple[str, ...]]
 
 def write_atomically(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(content)
-    os.replace(temporary, path)
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=path.parent, delete=False, prefix=f".{path.name}.", suffix=".tmp"
+    ) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(content)
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def apply(artifact: Artifact) -> Result:
-    if artifact.target.is_file():
-        current = artifact.target.read_text()
-        if current == artifact.content:
-            return Result(Outcome.UNCHANGED)
-        outcome = Outcome.UPDATED
-    else:
-        current = ""
-        outcome = Outcome.CREATED
-
-    added, removed = changed_lines(artifact.content, current)
+    if artifact.unavailable:
+        return Result(Outcome.UNAVAILABLE, reason=artifact.unavailable)
     try:
+        if artifact.target.is_symlink():
+            raise OSError(f"expected a regular snapshot file at {artifact.target}")
+        exists = artifact.target.exists()
+        current = artifact.target.read_text() if exists else ""
+        if exists and current == artifact.content:
+            return Result(Outcome.UNCHANGED)
         write_atomically(artifact.target, artifact.content)
     except OSError as error:
-        return Result(Outcome.FAILED, added, removed, str(error))
+        return Result(Outcome.FAILED, reason=str(error))
+    outcome = Outcome.UPDATED if exists else Outcome.CREATED
+    added, removed = changed_lines(artifact.content, current)
     return Result(outcome, added, removed)
 
 
 def describe(result: Result) -> str:
     if result.outcome is Outcome.UNCHANGED:
         return ""
-    if result.outcome is Outcome.FAILED:
+    if result.outcome in (Outcome.FAILED, Outcome.UNAVAILABLE):
         return result.reason
     return f"{len(result.added)} added, {len(result.removed)} removed"
 
@@ -155,12 +213,13 @@ def describe(result: Result) -> str:
 def build_table(rows: list[tuple[Artifact, Result]]) -> Table:
     table = plain_table()
     table.add_column(overflow="ellipsis")
-    table.add_column(justify="right", width=9)
+    table.add_column(justify="right", width=11)
     table.add_column(overflow="fold")
     styles = {
         Outcome.CREATED: "success",
         Outcome.UPDATED: "changed",
         Outcome.UNCHANGED: "dim",
+        Outcome.UNAVAILABLE: "warning",
         Outcome.FAILED: "failure",
     }
     for artifact, result in rows:
@@ -194,24 +253,20 @@ def show_changes(rows: list[tuple[Artifact, Result]]) -> None:
         show_panel(build_changes(updated), "changes", "changed")
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-
-    if not args.dotfiles.is_dir():
-        print_error(f"not a directory: {args.dotfiles}")
-        return 1
-
+def backup(source: Path, machine: str | None) -> int:
+    directory = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
     try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        target = inventory_path(source, machine)
         with console.status("reading system state"):
-            artifacts = collect(args.dotfiles)
-    except BackupError as error:
-        print_error(str(error))
-        return 1
+            artifacts = collect(target)
+        rows = [(artifact, apply(artifact)) for artifact in artifacts]
+    finally:
+        os.close(directory)
 
-    rows = [(artifact, apply(artifact)) for artifact in artifacts]
     failures = sum(1 for _, result in rows if result.outcome is Outcome.FAILED)
 
-    show_panel(build_table(rows), "backup")
+    show_panel(build_table(rows), f"backup {target.name}")
     show_changes(rows)
 
     if failures:
@@ -228,6 +283,17 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if not args.dotfiles.is_dir():
+            raise BackupError(f"not a directory: {args.dotfiles}")
+        return backup(args.dotfiles, args.machine)
+    except (BackupError, OSError, ValueError) as error:
+        print_error(str(error))
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="backup_system_state",
@@ -241,6 +307,11 @@ def build_parser() -> argparse.ArgumentParser:
             os.environ.get("DOTFILES_PATH", Path(__file__).resolve().parents[1])
         ),
         help="dotfiles repo root, defaults to DOTFILES_PATH or the parent of this script",
+    )
+    parser.add_argument(
+        "--machine",
+        metavar="id",
+        help="inventory id, defaults to ~/.config/manage_df/machine-id",
     )
     return parser
 

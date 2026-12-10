@@ -1,0 +1,2 @@
+platform = "arch"
+packages = ["git", "fish", "agents", "codex", "lazygit", "bin"]

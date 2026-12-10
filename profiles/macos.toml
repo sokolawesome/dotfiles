@@ -1,0 +1,2 @@
+platform = "macos"
+packages = ["git", "fish", "aerospace", "agents", "claude", "codex"]

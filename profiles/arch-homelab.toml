@@ -1,0 +1,2 @@
+platform = "arch"
+packages = ["git", "fish", "arch-admin", "bin"]

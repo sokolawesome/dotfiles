@@ -2,33 +2,28 @@
 """Stow, unstow or restow the dotfiles packages with gnu stow."""
 
 import argparse
+import fcntl
+import json
 import os
+import platform
+import re
 import shutil
 import subprocess
+import tempfile
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 from rich.markup import escape
-from rich.table import Table
 from rich_argparse import RichHelpFormatter
 
-from _common import (
-    console,
-    plain_table,
-    print_error,
-    run_cli,
-    show_panel,
-)
+from _common import console, print_error, run_cli
 from _prompts import Option, choose_many
 
-PACKAGES = {
-    "home": Path.home(),
-    "config": Path.home() / ".config",
-    "bin": Path.home() / ".local" / "bin",
-    "agents": Path.home() / ".agents",
-    "claude": Path.home() / ".claude",
-    "codex": Path.home() / ".codex",
-}
+PLATFORMS = ("arch", "macos")
+PROFILE_RECORD = Path(".config/manage_df/profile.json")
+AGENT_SKILLS = Path(".agents/skills")
+NAME = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 
 STOW_FLAGS = ("--no-folding",)
 SIMULATION_NOTICE = "WARNING: in simulation mode"
@@ -38,54 +33,12 @@ class ManageError(Exception):
     pass
 
 
-@dataclass(frozen=True)
-class Action:
-    flag: str
-    verb: str
-
-    @property
-    def simulated(self) -> bool:
-        return self.flag == "-n"
-
-    @property
-    def links(self) -> bool:
-        return self.flag in ("", "-R")
-
-
-ACTIONS = {
-    "stow": Action("", "stowing"),
-    "restow": Action("-R", "restowing"),
-    "unstow": Action("-D", "unstowing"),
-    "dry-run": Action("-n", "dry-run"),
-}
-
-
-@dataclass(frozen=True)
-class Result:
-    package: str
-    target: Path
-    outcome: str
-    detail: str = ""
-
-
-def stow_command(
-    action: Action, source: Path, target: Path, package: str, verbose: bool
-) -> list[str]:
-    command = ["stow", *STOW_FLAGS]
-    if action.flag:
-        command.append(action.flag)
-    if verbose:
-        command.append("-v")
-    command += ["--dir", str(source), "-t", str(target), package]
-    return command
-
-
 def require_stow() -> None:
     if shutil.which("stow") is None:
-        raise ManageError("gnu stow not found, install with 'sudo pacman -S stow'")
+        raise ManageError("gnu stow not found; install it for this host and try again")
 
 
-def stow_output(finished: subprocess.CompletedProcess) -> str:
+def stow_output(finished: subprocess.CompletedProcess[str]) -> str:
     lines = f"{finished.stdout}\n{finished.stderr}".splitlines()
     return "\n".join(
         line
@@ -94,112 +47,455 @@ def stow_output(finished: subprocess.CompletedProcess) -> str:
     )
 
 
-def run_package(source: Path, package: str, action: Action, verbose: bool) -> Result:
-    target = PACKAGES[package]
-    if not (source / package).is_dir():
-        return Result(package, target, "missing")
-
-    if not target.is_dir():
-        if action.links:
-            target.mkdir(parents=True)
-        elif action.simulated:
-            return Result(
-                package,
-                target,
-                "done",
-                f"MKDIR: {target}, then link everything in {package}",
-            )
-        else:
-            return Result(package, target, "done")
-    command = stow_command(action, source, target, package, verbose)
-    finished = subprocess.run(command, capture_output=True, text=True, check=False)
-    output = stow_output(finished)
-    if finished.returncode != 0:
-        return Result(package, target, "failed", output)
-    return Result(package, target, "done", output if verbose else "")
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    platform: str
+    packages: tuple[str, ...]
 
 
-def build_table(results: list[Result]) -> Table:
-    table = plain_table()
-    table.add_column(width=8)
-    table.add_column(overflow="ellipsis")
-    table.add_column(overflow="fold")
-    styles = {
-        "done": "success",
-        "failed": "failure",
-        "missing": "warning",
-    }
-    for result in results:
-        table.add_row(
-            f"[name]{result.package}[/]",
-            f"[{styles[result.outcome]}]{result.outcome}[/]",
-            f"[dim]{escape(str(result.target))}[/]",
+@dataclass(frozen=True)
+class Package:
+    name: str
+    root: Path
+    target: Path
+
+    @property
+    def source(self) -> Path:
+        return self.root / self.name
+
+
+@dataclass(frozen=True)
+class Selection:
+    install: tuple[str, ...]
+    remove: tuple[str, ...]
+    installed_after: tuple[str, ...]
+
+
+@dataclass
+class StowGroup:
+    root: Path
+    target: Path
+    remove: list[str]
+    install: list[str]
+
+    def run(self, scratch: Path, *, simulate: bool, target: Path) -> str:
+        command = [
+            "stow",
+            *STOW_FLAGS,
+            "-v",
+            "--dir",
+            str(self.root),
+            "-t",
+            str(target),
+        ]
+        if simulate:
+            command.append("-n")
+        if self.remove:
+            command += ["-D", *self.remove]
+        if self.install:
+            command += ["-S", *self.install]
+        # profile plans use the repo's stow rules, independently of local .stowrc files
+        environment = {**os.environ, "HOME": str(scratch), "LC_ALL": "C"}
+        finished = subprocess.run(
+            command,
+            cwd=scratch,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
         )
-    return table
+        output = stow_output(finished)
+        if finished.returncode or "WARNING: skipping" in output:
+            raise ManageError(
+                output or f"stow exited with status {finished.returncode}"
+            )
+        return output
 
 
-def build_detail(results: list[Result]) -> Table:
-    table = plain_table()
-    table.add_column(width=8)
-    table.add_column(overflow="fold")
-    for result in results:
-        for line in result.detail.splitlines():
-            table.add_row(f"[name]{result.package}[/]", f"[dim]{escape(line)}[/]")
-    return table
+def package_names(value: object, location: Path) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(
+        isinstance(name, str) and NAME.fullmatch(name) for name in value
+    ):
+        raise ManageError(f"expected a list of package names in {location}")
+    if len(value) != len(set(value)):
+        raise ManageError(f"duplicate package name in {location}")
+    names = tuple(value)
+    check_dependencies(names, str(location))
+    return names
 
 
-def report(action: Action, results: list[Result], verbose: bool) -> int:
-    show_panel(build_table(results), action.verb)
-    failures = [result for result in results if result.outcome == "failed"]
-    succeeded = [result for result in results if result.outcome == "done"]
-    if verbose:
-        if any(result.detail for result in succeeded):
-            show_panel(build_detail(succeeded), "stow output", "warning")
-        else:
-            console.print("[dim]stow made no changes[/]")
-
-    if failures:
-        show_panel(build_detail(failures), "errors", "failure")
-        return 1
-    return 0
+def check_dependencies(packages: tuple[str, ...], context: str) -> None:
+    if "codex" in packages and "agents" not in packages:
+        raise ManageError(f"codex requires agents in {context}")
 
 
-def pick_packages() -> list[str]:
-    packages = list(PACKAGES)
+def read_profile(source: Path, name: str) -> Profile:
+    if not NAME.fullmatch(name):
+        raise ManageError(f"invalid profile name: {name}")
+    path = source / "profiles" / f"{name}.toml"
+    with path.open("rb") as file:
+        data = tomllib.load(file)
+    system = data.get("platform")
+    if system not in PLATFORMS:
+        raise ManageError(f"expected a supported platform in {path}")
+    return Profile(name, system, package_names(data.get("packages"), path))
+
+
+def host_platform() -> str:
+    system = platform.system()
+    if system == "Darwin":
+        return "macos"
+    if system == "Linux" and platform.freedesktop_os_release().get("ID") == "arch":
+        return "arch"
+    return system.lower()
+
+
+def check_wsl_paths(*paths: Path) -> None:
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        mount, _, filesystem = line.partition(" - ")
+        if filesystem.startswith("drvfs ") or "aname=drvfs" in filesystem:
+            target = re.sub(
+                r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), mount.split()[4]
+            )
+            for path in paths:
+                if path.is_relative_to(target):
+                    raise ManageError(f"use a path inside the arch wsl distro: {path}")
+
+
+def resolve_package(source: Path, home: Path, name: str) -> Package:
+    if name == "bin":
+        package = Package(name, source, home / ".local/bin")
+    else:
+        package = Package(name, source / "packages", home)
+    if package.source.is_symlink() or not package.source.is_dir():
+        raise ManageError(f"unknown package {name}: {package.source}")
+    return package
+
+
+def pick_packages(
+    names: tuple[str, ...], installed: tuple[str, ...], source: Path, home: Path
+) -> tuple[str, ...]:
+    if not names:
+        return ()
     options = [
-        Option(package, (package,), str(PACKAGES[package])) for package in packages
+        Option(name, (name,), str(resolve_package(source, home, name).source))
+        for name in names
     ]
-    return choose_many("which packages", options, packages, required=True)
+    checked = tuple(name for name in names if name in installed) or names
+    return tuple(choose_many("which packages", options, checked, required=True))
+
+
+def select_packages(
+    args: argparse.Namespace,
+    profile: Profile,
+    installed: tuple[str, ...],
+    source: Path,
+    home: Path,
+) -> Selection:
+    if args.action == "unstow":
+        candidates = tuple(dict.fromkeys((*installed, *profile.packages)))
+        removed = (
+            pick_packages(candidates, installed, source, home)
+            if args.pick
+            else candidates
+        )
+        remaining = tuple(name for name in installed if name not in removed)
+        return Selection((), removed, remaining)
+    if args.pick:
+        chosen = pick_packages(profile.packages, installed, source, home)
+        return Selection(chosen, (), tuple(dict.fromkeys((*installed, *chosen))))
+    removed = tuple(name for name in installed if name not in profile.packages)
+    return Selection(profile.packages, removed, profile.packages)
+
+
+def check_directories(home: Path, directory: Path) -> None:
+    path = home
+    for part in directory.relative_to(home).parts:
+        path /= part
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ManageError(f"conflict: expected a real directory at {path}")
+
+
+def read_record(path: Path, source: Path) -> tuple[str | None, tuple[str, ...]]:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ManageError(f"conflict: expected a regular profile record at {path}")
+    if not path.exists():
+        return None, ()
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("profile"), str):
+        raise ManageError(f"invalid profile record: {path}")
+    if data.get("source") != str(source):
+        raise ManageError(f"use the checkout recorded in {path}: {data.get('source')}")
+    return data["profile"], package_names(data.get("packages"), path)
+
+
+def save_record(path: Path, source: Path, name: str, packages: tuple[str, ...]) -> None:
+    content = (
+        json.dumps(
+            {
+                "profile": name,
+                "source": str(source),
+                "packages": packages,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    if path.is_file() and path.read_text() == content:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(content)
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def package_paths(packages: list[Package], scratch: Path) -> dict[Path, Package]:
+    owners: dict[Path, Package] = {}
+    for package in packages:
+        group = StowGroup(package.root, package.target, [], [package.name])
+        output = group.run(scratch, simulate=True, target=scratch)
+        for line in output.splitlines():
+            if not line.startswith("LINK: "):
+                continue
+            relative, _, _ = line.removeprefix("LINK: ").partition(" => ")
+            destination = package.target / relative
+            if destination in owners:
+                raise ManageError(
+                    f"duplicate target {destination}: {owners[destination].name}, {package.name}"
+                )
+            owners[destination] = package
+    for destination in owners:
+        if any(parent in owners for parent in destination.parents):
+            raise ManageError(f"a package owns a parent directory of {destination}")
+    return owners
+
+
+def owns_link(package: Package, path: Path) -> bool:
+    if not path.is_symlink():
+        return False
+    link = path.readlink()
+    return not link.is_absolute() and Path(os.path.normpath(path.parent / link)) == (
+        package.source / path.relative_to(package.target)
+    )
+
+
+def is_legacy_skill_directory(package: Package, path: Path) -> bool:
+    if (
+        package.name != "agents"
+        or path.parent != package.target / AGENT_SKILLS
+        or path.is_symlink()
+        or not path.is_dir()
+    ):
+        return False
+    skill_file = path / "SKILL.md"
+    entries = list(path.iterdir())
+    return not entries or (entries == [skill_file] and owns_link(package, skill_file))
+
+
+def upgrade_skill_directory(package: Package, path: Path) -> None:
+    if not is_legacy_skill_directory(package, path):
+        raise ManageError(f"conflict: skill directory changed at {path}")
+    skill_file = path / "SKILL.md"
+    old_link = skill_file.readlink() if skill_file.is_symlink() else None
+    target = package.source / path.relative_to(package.target)
+    if old_link is not None:
+        skill_file.unlink()
+    try:
+        path.rmdir()
+    except OSError:
+        if old_link is not None and not path.is_symlink() and path.is_dir():
+            skill_file.symlink_to(old_link)
+        raise
+    try:
+        path.symlink_to(os.path.relpath(target, path.parent), target_is_directory=True)
+    except OSError:
+        if old_link is not None and not (path.exists() or path.is_symlink()):
+            path.mkdir()
+            skill_file.symlink_to(old_link)
+        raise
+
+
+def validate_destinations(
+    home: Path, desired: dict[Path, Package], retired: dict[Path, Package]
+) -> dict[Path, Package]:
+    skill_upgrades: dict[Path, Package] = {}
+    for path in desired.keys() | retired.keys():
+        if path.is_relative_to(home / PROFILE_RECORD.parent):
+            raise ManageError(f"target reserved for local manage_df settings: {path}")
+        check_directories(home, path.parent)
+        if (package := desired.get(path)) and is_legacy_skill_directory(package, path):
+            skill_upgrades[path] = package
+            continue
+        if (package := retired.get(path)) and is_legacy_skill_directory(package, path):
+            continue
+        if (path.exists() or path.is_symlink()) and not any(
+            owns_link(owners[path], path)
+            for owners in (desired, retired)
+            if path in owners
+        ):
+            raise ManageError(
+                f"conflict: {path} is not a link owned by the planned package"
+            )
+    return skill_upgrades
+
+
+def plan_groups(
+    desired: list[Package], retired: list[Package], restow: bool
+) -> list[StowGroup]:
+    groups: dict[tuple[Path, Path], StowGroup] = {}
+    for package in [*retired, *desired]:
+        groups.setdefault(
+            (package.root, package.target),
+            StowGroup(package.root, package.target, [], []),
+        )
+    for package in retired:
+        groups[package.root, package.target].remove.append(package.name)
+    for package in desired:
+        group = groups[package.root, package.target]
+        group.install.append(package.name)
+        if restow:
+            group.remove.append(package.name)
+    return list(groups.values())
+
+
+def preview_groups(groups: list[StowGroup], scratch: Path, verbose: bool) -> None:
+    for group in groups:
+        target = group.target if group.target.is_dir() else scratch
+        if target == scratch and not group.install:
+            continue
+        output = group.run(scratch, simulate=True, target=target)
+        lines = output.splitlines()
+        for line in lines:
+            # stow can also clean up dangling links from packages outside this group
+            if line.startswith("UNLINK: "):
+                path = group.target / line.removeprefix("UNLINK: ")
+                if not any(
+                    owns_link(Package(name, group.root, group.target), path)
+                    for name in group.remove
+                ):
+                    raise ManageError(
+                        f"conflict: stow would remove an unowned link at {path}"
+                    )
+        if verbose:
+            if target == scratch:
+                console.print(f"[dim]mkdir {escape(str(group.target))}[/]")
+                lines = [line.partition(" => ")[0] for line in lines]
+            if lines:
+                console.print(escape("\n".join(lines)))
+
+
+def deploy_profile(args: argparse.Namespace, source: Path, home: Path) -> None:
+    path = home / PROFILE_RECORD
+    check_directories(home, path.parent)
+    active, installed = read_record(path, source)
+    name = active if args.profile in (None, "saved") else args.profile
+    if name is None:
+        raise ManageError("no saved profile; choose one with --profile <name>")
+    profile = read_profile(source, name)
+    if not args.dry_run:
+        current = host_platform()
+        if profile.platform != current:
+            raise ManageError(
+                f"profile {name} requires {profile.platform}; host is {current}"
+            )
+        if current == "arch" and "microsoft" in platform.release().lower():
+            check_wsl_paths(home, source)
+
+    deleting = args.action == "unstow"
+    if deleting and active is not None and active != name:
+        raise ManageError(
+            f"profile {active} is active; delete it with --profile saved --delete"
+        )
+    selection = select_packages(args, profile, installed, source, home)
+    check_dependencies(selection.installed_after, "the selected packages")
+    desired = [resolve_package(source, home, item) for item in selection.install]
+    retired = [resolve_package(source, home, item) for item in selection.remove]
+    groups = plan_groups(desired, retired, args.action == "restow")
+
+    console.print(f"[name]profile {name}[/]")
+    for package in [*desired, *retired]:
+        status = (
+            "remove"
+            if package in retired
+            else "retain"
+            if package.name in installed
+            else "add"
+        )
+        console.print(
+            f"{status} {package.name}: {escape(str(package.source))} → {escape(str(package.target))}"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="manage_df-") as temporary:
+        scratch = Path(temporary).resolve()
+        skill_upgrades = validate_destinations(
+            home, package_paths(desired, scratch), package_paths(retired, scratch)
+        )
+        preview_groups(groups, scratch, args.dry_run or args.verbose)
+        for directory in sorted(skill_upgrades):
+            console.print(f"upgrade skill directory: {escape(str(directory))}")
+        if args.dry_run:
+            return
+
+        completed = []
+        try:
+            for directory, package in sorted(skill_upgrades.items()):
+                upgrade_skill_directory(package, directory)
+            for group in groups:
+                if group.install:
+                    group.target.mkdir(parents=True, exist_ok=True)
+                if group.target.is_dir():
+                    output = group.run(scratch, simulate=False, target=group.target)
+                    if output and args.verbose:
+                        console.print(escape(output))
+                completed.extend(dict.fromkeys([*group.remove, *group.install]))
+            if deleting and not selection.installed_after:
+                path.unlink(missing_ok=True)
+            else:
+                save_record(path, source, profile.name, selection.installed_after)
+        except (ManageError, OSError):
+            console.print(
+                f"[warning]completed packages: {', '.join(completed) or 'none'}[/]"
+            )
+            console.print("[warning]fix the error and retry the same command[/]")
+            raise
+
+
+def run_profile(args: argparse.Namespace, source: Path) -> int:
+    home = Path.home().resolve()
+    directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_SH if args.dry_run else fcntl.LOCK_EX)
+        deploy_profile(args, source.resolve(), home)
+    finally:
+        os.close(directory)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    action = ACTIONS[args.action]
-    verbose = args.verbose or action.simulated
+    source = args.dotfiles
 
     try:
         require_stow()
-    except ManageError as error:
+        if not source.is_dir():
+            raise ManageError(f"not a directory: {source}")
+        return run_profile(args, source)
+    except (ManageError, OSError, ValueError) as error:
         print_error(str(error))
         return 1
-
-    source = args.dotfiles
-    if not source.is_dir():
-        print_error(f"not a directory: {source}")
-        return 1
-
-    packages = pick_packages() if args.pick else list(PACKAGES)
-
-    results = [run_package(source, package, action, verbose) for package in packages]
-    return report(action, results, verbose)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="manage_df",
         formatter_class=RichHelpFormatter,
-        description="stow the dotfiles packages with gnu stow",
-        epilog=f"packages: {', '.join(PACKAGES)}",
+        description="apply a dotfiles profile with gnu stow",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -218,17 +514,20 @@ def build_parser() -> argparse.ArgumentParser:
         dest="action",
         help="remove the symlinks",
     )
-    mode.add_argument(
+    parser.add_argument(
         "-d",
         "--dry-run",
-        action="store_const",
-        const="dry-run",
-        dest="action",
+        action="store_true",
         help="show what stow would change",
     )
     parser.set_defaults(action="stow")
     parser.add_argument(
-        "-i", "--pick", action="store_true", help="pick the packages from a list"
+        "-i", "--pick", action="store_true", help="act on selected profile packages"
+    )
+    parser.add_argument(
+        "--profile",
+        metavar="name",
+        help="use a named profile (defaults to the saved profile)",
     )
     parser.add_argument(
         "-v", "--verbose", action="store_true", help="show stow's own output"
