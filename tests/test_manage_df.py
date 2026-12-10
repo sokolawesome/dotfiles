@@ -273,7 +273,9 @@ def save_package(source, name, target):
 
 def check_installed_codex_hook(source, home):
     skills = home / ".agents/skills"
-    for canonical in (source / "packages/agents/skills").iterdir():
+    assert not skills.parent.is_symlink()
+    assert not skills.is_symlink()
+    for canonical in (source / "packages/agents/.agents/skills").iterdir():
         installed = skills / canonical.name
         assert installed.is_symlink()
         assert installed.resolve() == canonical
@@ -381,7 +383,7 @@ def test_macos_keeps_local_files_and_loads_the_installed_skill(
     )
     assert (
         profile_home / ".claude/skills"
-    ).resolve() == packaged_repo / "packages/agents/skills"
+    ).resolve() == packaged_repo / "packages/agents/.agents/skills"
     instruction = profile_home / ".claude/CLAUDE.md"
     assert (
         instruction.resolve()

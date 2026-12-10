@@ -22,7 +22,7 @@ Add optional apps such as `starship`, `yazi`, `opencode` or `zed` to the profile
 
 | Package | Installed files |
 | --- | --- |
-| `agents` | Shared skills under `~/.agents/skills`. Stow links each skill directory so Codex can discover it. Local skill directories can sit beside the managed links. |
+| `agents` | Shared skills from `packages/agents/.agents/skills/`. Stow links each skill directory under `~/.agents/skills/`, where local skills can sit beside them. |
 | `codex` | `~/.codex/hooks.json`. Select `agents` with it so the session-start hook can read the shared `adhd-bro` skill. |
 | `claude` | `~/.claude/skills` links to the shared skills directory in the checkout. `~/.claude/CLAUDE.md` points to the OpenCode instructions in the checkout. |
 | `opencode` | `~/.config/opencode/AGENTS.md` for accounts that use OpenCode. |

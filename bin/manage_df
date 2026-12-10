@@ -25,7 +25,6 @@ PROFILE_RECORD = Path(".config/manage_df/profile.json")
 AGENT_SKILLS = Path(".agents/skills")
 NAME = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 
-STOW_FLAGS = ("--no-folding",)
 SIMULATION_NOTICE = "WARNING: in simulation mode"
 
 
@@ -64,6 +63,10 @@ class Package:
     def source(self) -> Path:
         return self.root / self.name
 
+    @property
+    def folding_root(self) -> Path | None:
+        return AGENT_SKILLS if self.name == "agents" else None
+
 
 @dataclass(frozen=True)
 class Selection:
@@ -78,17 +81,34 @@ class StowGroup:
     target: Path
     remove: list[str]
     install: list[str]
+    folding_root: Path | None
+
+    @property
+    def target_directory(self) -> Path:
+        if self.folding_root is None:
+            return self.target
+        return self.target / self.folding_root
+
+    def simulate(self, scratch: Path, *, empty: bool = False) -> str:
+        if not empty and self.target_directory.is_dir():
+            return self.run(scratch, simulate=True, target=self.target)
+        with tempfile.TemporaryDirectory(dir=scratch) as temporary:
+            target = Path(temporary)
+            if self.folding_root is not None:
+                (target / self.folding_root).mkdir(parents=True)
+            return self.run(scratch, simulate=True, target=target)
 
     def run(self, scratch: Path, *, simulate: bool, target: Path) -> str:
         command = [
             "stow",
-            *STOW_FLAGS,
             "-v",
             "--dir",
             str(self.root),
             "-t",
             str(target),
         ]
+        if self.folding_root is None:
+            command.append("--no-folding")
         if simulate:
             command.append("-n")
         if self.remove:
@@ -258,8 +278,10 @@ def save_record(path: Path, source: Path, name: str, packages: tuple[str, ...]) 
 def package_paths(packages: list[Package], scratch: Path) -> dict[Path, Package]:
     owners: dict[Path, Package] = {}
     for package in packages:
-        group = StowGroup(package.root, package.target, [], [package.name])
-        output = group.run(scratch, simulate=True, target=scratch)
+        group = StowGroup(
+            package.root, package.target, [], [package.name], package.folding_root
+        )
+        output = group.simulate(scratch, empty=True)
         for line in output.splitlines():
             if not line.startswith("LINK: "):
                 continue
@@ -348,16 +370,18 @@ def validate_destinations(
 def plan_groups(
     desired: list[Package], retired: list[Package], restow: bool
 ) -> list[StowGroup]:
-    groups: dict[tuple[Path, Path], StowGroup] = {}
+    groups: dict[tuple[Path, Path, Path | None], StowGroup] = {}
     for package in [*retired, *desired]:
         groups.setdefault(
-            (package.root, package.target),
-            StowGroup(package.root, package.target, [], []),
+            (package.root, package.target, package.folding_root),
+            StowGroup(package.root, package.target, [], [], package.folding_root),
         )
     for package in retired:
-        groups[package.root, package.target].remove.append(package.name)
+        groups[package.root, package.target, package.folding_root].remove.append(
+            package.name
+        )
     for package in desired:
-        group = groups[package.root, package.target]
+        group = groups[package.root, package.target, package.folding_root]
         group.install.append(package.name)
         if restow:
             group.remove.append(package.name)
@@ -366,10 +390,10 @@ def plan_groups(
 
 def preview_groups(groups: list[StowGroup], scratch: Path, verbose: bool) -> None:
     for group in groups:
-        target = group.target if group.target.is_dir() else scratch
-        if target == scratch and not group.install:
+        missing = not group.target_directory.is_dir()
+        if missing and not group.install:
             continue
-        output = group.run(scratch, simulate=True, target=target)
+        output = group.simulate(scratch)
         lines = output.splitlines()
         for line in lines:
             # stow can also clean up dangling links from packages outside this group
@@ -383,8 +407,8 @@ def preview_groups(groups: list[StowGroup], scratch: Path, verbose: bool) -> Non
                         f"conflict: stow would remove an unowned link at {path}"
                     )
         if verbose:
-            if target == scratch:
-                console.print(f"[dim]mkdir {escape(str(group.target))}[/]")
+            if missing:
+                console.print(f"[dim]mkdir {escape(str(group.target_directory))}[/]")
                 lines = [line.partition(" => ")[0] for line in lines]
             if lines:
                 console.print(escape("\n".join(lines)))
@@ -448,8 +472,9 @@ def deploy_profile(args: argparse.Namespace, source: Path, home: Path) -> None:
                 upgrade_skill_directory(package, directory)
             for group in groups:
                 if group.install:
-                    group.target.mkdir(parents=True, exist_ok=True)
-                if group.target.is_dir():
+                    # keep the shared skills root open for both managed and local skills
+                    group.target_directory.mkdir(parents=True, exist_ok=True)
+                if group.target_directory.is_dir():
                     output = group.run(scratch, simulate=False, target=group.target)
                     if output and args.verbose:
                         console.print(escape(output))
