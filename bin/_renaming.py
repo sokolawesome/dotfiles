@@ -14,6 +14,7 @@ from _common import (
     print_error,
     show_panel,
 )
+from _media_files import fingerprint, preserve_files, publish_files
 from _prompts import Option, choose_many, confirm, interactive
 
 
@@ -135,20 +136,32 @@ def show_blocked(blocked: list[Rename]) -> None:
 
 def apply_renames(renames: list[Rename]) -> int:
     failures = 0
-    for rename in renames:
+    by_source = {r.source: r for r in renames}
+    for files in track_sets(list(by_source)):
+        group = [by_source[path] for path in files]
         try:
-            if rename.target_path.exists(follow_symlinks=False):
-                raise FileExistsError(f"{rename.target} already exists")
-            rename.source.rename(rename.target_path)
-        except OSError as error:
+            if len(group) > 1:
+                staged = {
+                    r.target_path: (r.source, fingerprint(r.source)) for r in group
+                }
+                with publish_files(staged, files), preserve_files(files):
+                    for path in files:
+                        path.unlink()
+            else:
+                rename = group[0]
+                if rename.target_path.exists(follow_symlinks=False):
+                    raise FileExistsError(f"{rename.target} already exists")
+                rename.source.rename(rename.target_path)
+        except (OSError, ValueError) as error:
             console.print(
-                f"  [failure]x[/] {escape(rename.label)}: {escape(str(error))}"
+                f"  [failure]x[/] {escape(group[0].label)}: {escape(str(error))}"
             )
-            failures += 1
+            failures += len(group)
         else:
-            console.print(
-                f"  [success]+[/] {escape(rename.label)} [dim]->[/] {escape(rename.target)}"
-            )
+            for rename in group:
+                console.print(
+                    f"  [success]+[/] {escape(rename.label)} [dim]->[/] {escape(rename.target)}"
+                )
     return failures
 
 
@@ -167,13 +180,46 @@ def remove_emptied_folders(renames: list[Rename]) -> None:
             folder = folder.parent
 
 
+def track_sets(paths: list[Path]) -> list[tuple[Path, ...]]:
+    grouped: dict[Path, list[Path]] = {}
+    for path in paths:
+        key = (
+            path.with_suffix(".idx")
+            if path.suffix.lower() in (".idx", ".sub")
+            else path
+        )
+        grouped.setdefault(key, []).append(path)
+    return [tuple(files) for files in grouped.values()]
+
+
 def pick_renames(renames: list[Rename], skipped: list[Path]) -> list[Rename]:
     pending = [rename for rename in renames if not rename.settled]
     show_skipped(skipped)
-    options = [Option(rename, (rename.label, "→", rename.target)) for rename in pending]
-    chosen = choose_many(
-        f"rename {plural(len(pending), 'file')}", options, pending, required=True
+    by_source = {rename.source: rename for rename in pending}
+    sets = track_sets(list(by_source))
+    options = [
+        Option(
+            by_source[files[0]],
+            (
+                ", ".join(by_source[path].label for path in files),
+                "→",
+                ", ".join(by_source[path].target for path in files),
+            ),
+        )
+        for files in sets
+    ]
+    groups = choose_many(
+        f"rename {plural(len(pending), 'file')}",
+        options,
+        [o.value for o in options],
+        required=True,
     )
+    chosen = {
+        by_source[path]
+        for files in sets
+        if by_source[files[0]] in groups
+        for path in files
+    }
     return [
         rename if rename.settled or rename in chosen else rename.left_alone()
         for rename in renames

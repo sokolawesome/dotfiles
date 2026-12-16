@@ -1,3 +1,6 @@
+import os
+from pathlib import Path
+
 import pytest
 
 from conftest import answer, load_module
@@ -459,3 +462,163 @@ def test_four_digit_episodes_keep_every_digit(tmp_path, monkeypatch, name):
 
     assert code == 0
     assert files(folder) == {"S01E100.mkv": "S01E100.mkv", "S01E1000.mkv": name}
+
+
+def test_explicit_season_conflict_stops_before_renaming(tmp_path, monkeypatch, capsys):
+    folder = season_folder(tmp_path, "Show.S02E07.mkv", "Show - 08.mkv")
+    answer(monkeypatch, "y")
+
+    code = rename_episodes.main(["-s", "3", str(folder)])
+
+    assert code == 1
+    assert "conflict" in capsys.readouterr().out
+    assert sorted(files(folder)) == ["Show - 08.mkv", "Show.S02E07.mkv"]
+
+
+def test_bare_episode_numbers_match_nested_tracks_and_preserve_gaps(
+    tmp_path, monkeypatch
+):
+    folder = season_folder(tmp_path, "101.mkv", "103.mp4", "101.eng.srt", "102.eng.srt")
+    answer(monkeypatch, "y")
+
+    rename_episodes.main(["-o", "-100", str(folder)])
+
+    assert files(folder) == {
+        "S01E01.mkv": "101.mkv",
+        "S01E03.mp4": "103.mp4",
+        "S01E01.eng.srt": "101.eng.srt",
+        "102.eng.srt": "102.eng.srt",
+    }
+
+
+def test_interactive_season_and_first_episode_apply_to_the_whole_batch(
+    tmp_path, monkeypatch
+):
+    folder = season_folder(tmp_path, "Show - 101.mkv", "Show - 103.mkv", folder="Show")
+    monkeypatch.setattr(rename_episodes, "interactive", lambda: True, raising=False)
+    answer(monkeypatch, "2", "1", "y")
+
+    code = rename_episodes.main([str(folder)])
+
+    assert code == 0
+    assert sorted(files(folder)) == ["S02E01.mkv", "S02E03.mkv"]
+
+
+@pytest.mark.parametrize("extension", ["opus", "dts", "sup", "idx", "ssa", "thd"])
+def test_extracted_extensions_keep_their_tags(tmp_path, monkeypatch, extension):
+    name = f"Show - 01.rus.Studio.{extension}"
+    folder = season_folder(tmp_path, "Show - 01.mkv", name, "Show - 01.rus.Studio.sub")
+    answer(monkeypatch, "y")
+
+    rename_episodes.main([str(folder)])
+
+    assert files(folder) == {
+        "S01E01.mkv": "Show - 01.mkv",
+        f"S01E01.rus.Studio.{extension}": name,
+        "S01E01.rus.Studio.sub": "Show - 01.rus.Studio.sub",
+    }
+
+
+def test_extracted_audio_keeps_author_language_and_duplicate_number():
+    assert (
+        rename_episodes.target_suffix("Show - 01.fre.Studio 2.1.aac")
+        == ".fre.Studio 2.1.aac"
+    )
+
+
+def test_interactive_track_selection_keeps_sub_and_idx_together(tmp_path, monkeypatch):
+    folder = season_folder(
+        tmp_path, "Show - 01.eng.idx", "Show - 01.eng.sub", "Show - 01.mp4"
+    )
+    monkeypatch.setattr("_renaming.interactive", lambda: True)
+    answer(monkeypatch, "1", "y")
+
+    rename_episodes.main([str(folder)])
+
+    assert files(folder) == {
+        "S01E01.eng.sub": "Show - 01.eng.sub",
+        "S01E01.eng.idx": "Show - 01.eng.idx",
+        "Show - 01.mp4": "Show - 01.mp4",
+    }
+
+
+def test_three_letter_title_word_is_not_a_language_tag(tmp_path, monkeypatch):
+    folder = season_folder(
+        tmp_path, "The.Big.Show.S01E02.mkv", "The.Big.Show.S01E02.ass"
+    )
+    answer(monkeypatch, "eng", "Group", "y")
+
+    rename_episodes.main([str(folder)])
+
+    assert files(folder) == {
+        "S01E02.mkv": "The.Big.Show.S01E02.mkv",
+        "S01E02.eng.Group.ass": "The.Big.Show.S01E02.ass",
+    }
+
+
+def test_an_unparseable_video_does_not_leave_a_sidecar_only_batch(
+    tmp_path, monkeypatch
+):
+    directory = season_folder(tmp_path, "Feature.mp4", "Other - 01.eng.srt")
+    answer(monkeypatch, "y")
+
+    code = rename_episodes.main([str(directory)])
+
+    assert code == 1
+    assert files(directory) == {
+        "Feature.mp4": "Feature.mp4",
+        "Other - 01.eng.srt": "Other - 01.eng.srt",
+    }
+
+
+def test_title_words_are_not_extracted_language_codes():
+    assert rename_episodes.match_number("the.big.show.03.srt") == (None, "03")
+    assert rename_episodes.target_suffix("the.big.show.03.srt") == ".srt"
+
+
+def test_a_failed_vobsub_rename_keeps_both_original_files(tmp_path, monkeypatch):
+    directory = season_folder(tmp_path, "Show - 01.eng.idx", "Show - 01.eng.sub")
+    rename = Path.rename
+    link = os.link
+
+    def fail_sub(operation):
+        def move(source, target, *args, **kwargs):
+            if target == directory / "S01E01.eng.sub":
+                raise OSError("disk full")
+            return operation(source, target, *args, **kwargs)
+
+        return move
+
+    monkeypatch.setattr("pathlib.Path.rename", fail_sub(rename))
+    monkeypatch.setattr("os.link", fail_sub(link))
+    answer(monkeypatch, "y")
+
+    assert rename_episodes.main([str(directory)]) == 1
+
+    assert files(directory) == {
+        "Show - 01.eng.idx": "Show - 01.eng.idx",
+        "Show - 01.eng.sub": "Show - 01.eng.sub",
+    }
+
+
+def test_rollback_never_deletes_a_concurrent_hard_link(tmp_path, monkeypatch):
+    directory = season_folder(tmp_path, "Show - 01.eng.idx", "Show - 01.eng.sub")
+    link = os.link
+    other = directory / "S01E01.eng.sub"
+
+    def concurrent_link(source, target, *args, **kwargs):
+        if target == other:
+            link(source, other)
+        return link(source, target, *args, **kwargs)
+
+    monkeypatch.setattr("os.link", concurrent_link)
+    answer(monkeypatch, "y")
+
+    code = rename_episodes.main([str(directory)])
+
+    assert code == 1
+    assert files(directory) == {
+        "Show - 01.eng.idx": "Show - 01.eng.idx",
+        "Show - 01.eng.sub": "Show - 01.eng.sub",
+        "S01E01.eng.sub": "Show - 01.eng.sub",
+    }
