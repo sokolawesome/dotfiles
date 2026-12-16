@@ -426,3 +426,36 @@ def test_tracks_in_hidden_folders_are_ignored(tmp_path, monkeypatch):
 
     assert list(files(folder)) == ["S01E05.mkv"]
     assert (folder / ".Show - 05.extracting" / "Show - 05.mka").exists()
+
+
+def test_linked_track_folders_do_not_move_files_from_another_library(
+    tmp_path, monkeypatch
+):
+    folder = season_folder(tmp_path, "Show - 05.mkv")
+    other = tmp_path / "other"
+    other.mkdir()
+    sub = other / "Show - 05.eng.srt"
+    sub.write_text("keep")
+    (folder / "Subs").symlink_to(other, target_is_directory=True)
+    answer(monkeypatch, "y")
+
+    code = rename_episodes.main([str(folder)])
+
+    assert code == 0
+    assert sub.read_text() == "keep"
+    assert (folder / "Subs").readlink() == other
+    assert files(folder) == {"S01E05.mkv": "Show - 05.mkv"}
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Show.S01E1000.mkv", "Show.S01.E1000.mkv", "Show.1x1000.mkv", "Show Ep1000.mkv"],
+)
+def test_four_digit_episodes_keep_every_digit(tmp_path, monkeypatch, name):
+    folder = season_folder(tmp_path, "S01E100.mkv", name)
+    answer(monkeypatch, "y")
+
+    code = rename_episodes.main([str(folder)])
+
+    assert code == 0
+    assert files(folder) == {"S01E100.mkv": "S01E100.mkv", "S01E1000.mkv": name}
