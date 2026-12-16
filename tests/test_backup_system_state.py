@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from conftest import load_module
+from conftest import file_state, load_module
 
 backup_system_state = load_module("backup_system_state")
 
@@ -77,13 +77,16 @@ def test_backup_writes_every_list(tmp_path, monkeypatch):
 
 def test_a_second_run_reports_no_changes(tmp_path, monkeypatch, capsys):
     fake_system(monkeypatch)
-    run_backup(tmp_path)
+    assert run_backup(tmp_path) == 0
+    inventory = tmp_path / "inventory/test-host"
+    before = file_state(inventory)
     capsys.readouterr()
 
     code = run_backup(tmp_path)
 
     assert code == 0
     assert "no changes" in capsys.readouterr().out
+    assert file_state(inventory) == before
 
 
 def test_backup_counts_added_and_removed_packages(tmp_path, monkeypatch, capsys):

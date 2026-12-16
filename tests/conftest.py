@@ -27,3 +27,11 @@ def answer(monkeypatch, *lines):
     monkeypatch.setattr(
         "sys.stdin", io.StringIO("".join(f"{line}\n" for line in lines))
     )
+
+
+def file_state(root):
+    result = {}
+    for path in root.rglob("*"):
+        info = path.lstat()
+        result[path] = (info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
+    return result

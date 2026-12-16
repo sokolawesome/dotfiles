@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from conftest import ROOT, answer, load_module
+from conftest import ROOT, answer, file_state, load_module
 
 manage_df = load_module("manage_df")
 
@@ -28,6 +28,7 @@ def repo(tmp_path):
 @pytest.fixture
 def packaged_repo(tmp_path):
     source = tmp_path / "dotfiles"
+    shutil.copytree(ROOT / "profiles", source / "profiles")
     shutil.copytree(ROOT / "packages", source / "packages", symlinks=True)
     shutil.copytree(
         ROOT / "bin", source / "bin", ignore=shutil.ignore_patterns("__pycache__")
@@ -294,31 +295,38 @@ def check_installed_codex_hook(source, home):
 def test_wsl_preview_apply_repeat_and_delete(
     packaged_repo, profile_home, wsl_mountinfo
 ):
-    packages = ["git", "fish", "agents", "codex"]
-    save_profile(packaged_repo, packages)
     record = profile_home / manage_df.PROFILE_RECORD
     git = profile_home / ".config/git/shared.inc"
     fish = profile_home / ".config/fish/config.fish"
 
-    assert run(packaged_repo, "--profile", "test", "--dry-run") == 0
+    assert run(packaged_repo, "--profile", "arch-wsl", "--dry-run") == 0
     assert list(profile_home.iterdir()) == []
-    assert run(packaged_repo, "--profile", "test") == 0
+    assert run(packaged_repo, "--profile", "arch-wsl") == 0
     assert git.resolve() == packaged_repo / "packages/git/.config/git/shared.inc"
     assert (
         git.with_name("arch.inc").resolve()
         == packaged_repo / "packages/git/.config/git/arch.inc"
     )
     assert fish.resolve() == packaged_repo / "packages/fish/.config/fish/config.fish"
-    assert json.loads(record.read_text())["packages"] == packages
+    assert (profile_home / ".config/lazygit/config.yml").is_symlink()
+    assert (profile_home / ".local/bin/manage_df").is_symlink()
+    assert set(json.loads(record.read_text())["packages"]) == {
+        "git",
+        "fish",
+        "agents",
+        "codex",
+        "lazygit",
+        "bin",
+    }
     check_installed_codex_hook(packaged_repo, profile_home)
     assert not (profile_home / ".config/fish/functions/reflector-update.fish").exists()
     local_skill = profile_home / ".agents/skills/local/SKILL.md"
     local_skill.parent.mkdir()
     local_skill.write_text("local skill")
 
-    before = {path: path.lstat() for path in profile_home.rglob("*")}
+    before = file_state(profile_home)
     assert run(packaged_repo) == 0
-    assert {path: path.lstat() for path in profile_home.rglob("*")} == before
+    assert file_state(profile_home) == before
 
     assert run(packaged_repo, "--profile", "saved", "--delete", "--dry-run") == 0
     assert git.is_symlink()
@@ -361,11 +369,6 @@ def test_macos_keeps_local_files_and_loads_the_installed_skill(
     packaged_repo, profile_home, monkeypatch
 ):
     monkeypatch.setattr("platform.system", lambda: "Darwin")
-    save_profile(
-        packaged_repo,
-        ["git", "fish", "aerospace", "agents", "claude", "codex"],
-        platform="macos",
-    )
     local_fish = profile_home / ".config/fish/fish_variables"
     local_codex = profile_home / ".codex/config.toml"
     local_fish.parent.mkdir(parents=True)
@@ -373,7 +376,7 @@ def test_macos_keeps_local_files_and_loads_the_installed_skill(
     local_fish.write_text("fish preferences")
     local_codex.write_text("codex preferences")
 
-    code = run(packaged_repo, "--profile", "test")
+    code = run(packaged_repo, "--profile", "macos")
 
     assert code == 0
     aerospace = profile_home / ".config/aerospace/aerospace.toml"
@@ -394,7 +397,7 @@ def test_macos_keeps_local_files_and_loads_the_installed_skill(
     assert (profile_home / ".config/git/arch.inc").is_symlink()
     check_installed_codex_hook(packaged_repo, profile_home)
 
-    assert run(packaged_repo, "--profile", "test", "--delete") == 0
+    assert run(packaged_repo, "--profile", "macos", "--delete") == 0
     assert local_fish.read_text() == "fish preferences"
     assert local_codex.read_text() == "codex preferences"
 
@@ -403,11 +406,9 @@ def test_macos_keeps_local_files_and_loads_the_installed_skill(
 def test_homelab_installs_admin_tools_and_bin_scripts_run_from_their_links(
     packaged_repo, profile_home
 ):
-    save_profile(packaged_repo, ["git", "fish", "arch-admin", "bin"])
-
-    assert run(packaged_repo, "--profile", "test", "--dry-run") == 0
+    assert run(packaged_repo, "--profile", "arch-homelab", "--dry-run") == 0
     assert list(profile_home.iterdir()) == []
-    code = run(packaged_repo, "--profile", "test")
+    code = run(packaged_repo, "--profile", "arch-homelab")
 
     assert code == 0
     assert (profile_home / ".config/fish/functions/reflector-update.fish").is_symlink()
