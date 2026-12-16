@@ -249,3 +249,16 @@ def test_rename_all_names_the_folders_of_two_files_with_one_target(tmp_path, cap
 
     assert code == 1
     assert "from A/Show - 05.mka and B/Show - 05.mka" in capsys.readouterr().out
+
+
+def test_apply_preserves_a_dangling_symlink_that_appeared_after_preview(tmp_path):
+    source = tmp_path / "a.mkv"
+    source.write_text("keep")
+    target = tmp_path / "taken.mkv"
+    target.symlink_to("missing.mkv")
+
+    failures = _renaming.apply_renames([Rename(source, target.name)])
+
+    assert failures == 1
+    assert source.read_text() == "keep"
+    assert str(target.readlink()) == "missing.mkv"

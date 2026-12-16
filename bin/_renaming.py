@@ -137,7 +137,7 @@ def apply_renames(renames: list[Rename]) -> int:
     failures = 0
     for rename in renames:
         try:
-            if rename.target_path.exists():
+            if rename.target_path.exists(follow_symlinks=False):
                 raise FileExistsError(f"{rename.target} already exists")
             rename.source.rename(rename.target_path)
         except OSError as error:
