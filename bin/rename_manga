@@ -19,10 +19,9 @@ CHAPTER_WIDTH = 3
 
 ARCHIVE_SUFFIXES = (".cbz", ".cbr")
 
-ALREADY_VOLUME = re.compile(r"^(\d{1,3})$")
-ALREADY_CHAPTER = re.compile(r"^c(\d{1,4})$", re.IGNORECASE)
-
 LADDER = (
+    (VOLUME, VOLUME_WIDTH, re.compile(r"^(\d{1,3})$")),
+    (CHAPTER, CHAPTER_WIDTH, re.compile(r"^c(\d{1,4})$", re.IGNORECASE)),
     (
         VOLUME,
         VOLUME_WIDTH,
@@ -37,28 +36,13 @@ LADDER = (
 )
 
 
-def strip_archive_suffix(name: str) -> str:
-    return re.sub(r"\.[^.]+$", "", name)
-
-
 def archive_suffix(name: str) -> str | None:
-    for suffix in ARCHIVE_SUFFIXES:
-        if name.lower().endswith(suffix):
-            return suffix
-    return None
+    suffix = Path(name).suffix.lower()
+    return suffix if suffix in ARCHIVE_SUFFIXES else None
 
 
 def parse_kind_and_number(name: str) -> tuple[str, str] | None:
-    stem = strip_archive_suffix(name)
-
-    chapter = ALREADY_CHAPTER.match(stem)
-    if chapter:
-        return CHAPTER, pad(chapter.group(1), CHAPTER_WIDTH)
-
-    volume = ALREADY_VOLUME.match(stem)
-    if volume:
-        return VOLUME, pad(volume.group(1), VOLUME_WIDTH)
-
+    stem = Path(name).stem
     for kind, width, pattern in LADDER:
         match = pattern.search(stem)
         if match:
