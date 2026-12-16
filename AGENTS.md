@@ -31,6 +31,13 @@ Run the checks that cover the change from the repo root. The selected checks mus
 - Add a fish completion for every new script in `packages/fish/.config/fish/completions/<name>.fish`, in the same shape as the existing ones.
 
 ## Tests
+- Start each bug fix with a regression test. Run it against the broken code and check that it fails for the expected reason.
+- Preserve existing behaviour tests during refactors. Do not rewrite them to match the new implementation.
+- When you change an expected result, explain which user-facing behaviour changed and why.
+- For file operations, check the resulting contents and verify that unrelated files stay intact.
+- Check results independently of the code under test. Use known inputs and expected outputs. A success message alone cannot prove that a file changed correctly.
+- Before removing a test, name the remaining test that covers the same behaviour.
+
 - Test a script in `tests/test_<name>.py`, loading it with `load_module("<name>")` from `conftest.py`.
 - Test a shared `bin/_<name>.py` module in `tests/test_<name>.py` by importing it directly.
 - Name a test after the behaviour it checks, such as `test_existing_files_can_be_skipped`.
