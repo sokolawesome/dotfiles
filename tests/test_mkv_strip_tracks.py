@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -377,3 +378,187 @@ def test_a_killed_mux_or_missing_output_keeps_the_original(tmp_path, action, rea
     assert reason in error
     assert movie.read_bytes() == b"original"
     assert set(tmp_path.iterdir()) == {movie, tool}
+
+
+@needs_tools
+@pytest.mark.parametrize("apply", ["y", "n"])
+def test_all_shown_reports_filtered_subtitles_before_replacement(
+    tmp_path, monkeypatch, capsys, apply
+):
+    movie = make_mkv(tmp_path / "a.mkv", ["fre"], ["eng", "fre"])
+    original = movie.read_bytes()
+    answer(monkeypatch, "all", apply)
+
+    mkv.main([str(movie)])
+
+    out = capsys.readouterr().out
+    assert "all shown" in out
+    assert "1 filtered subtitle" in out
+    assert "replace" in out
+    if apply == "y":
+        assert tracks_in(movie) == [("audio", "fre", ""), ("subtitles", "eng", "")]
+    else:
+        assert movie.read_bytes() == original
+
+
+@needs_tools
+def test_one_empty_replacement_answer_skips_both_episodes(
+    tmp_path, monkeypatch, capsys
+):
+    first = make_mkv(tmp_path / "1.mkv", ["rus", "eng"], [])
+    others = [make_mkv(tmp_path / f"{i}.mkv", ["eng"], ["fre:Hidden"]) for i in (2, 3)]
+    originals = [path.read_bytes() for path in others]
+    answer(monkeypatch, "1", "", "y")
+
+    mkv.main([str(tmp_path)])
+
+    assert [path.read_bytes() for path in others] == originals
+    assert tracks_in(first) == [("audio", "rus", "")]
+    assert capsys.readouterr().out.count("no rus audio") == 1
+
+
+@needs_tools
+def test_filtered_subtitles_are_never_replacements(tmp_path, monkeypatch, capsys):
+    make_mkv(tmp_path / "1.mkv", ["eng"], ["eng"])
+    other = make_mkv(tmp_path / "2.mkv", ["eng"], ["fre:Hidden"])
+    before = other.read_bytes()
+    answer(monkeypatch, "all", "", "y")
+
+    mkv.main([str(tmp_path)])
+
+    assert "Hidden" not in capsys.readouterr().out
+    assert other.read_bytes() == before
+
+
+@needs_tools
+def test_last_audio_removal_is_explicit_in_review(tmp_path, monkeypatch, capsys):
+    movie = make_mkv(tmp_path / "a.mkv", ["rus"], ["eng"])
+    answer(monkeypatch, "2", "y")
+
+    mkv.main([str(movie)])
+
+    assert "remove all audio" in capsys.readouterr().out
+    assert tracks_in(movie) == [("subtitles", "eng", "")]
+
+
+@needs_tools
+def test_a_title_only_edit_preserves_other_titles_and_streams(
+    tmp_path, monkeypatch, capsys
+):
+    movie = make_mkv(tmp_path / "a.mkv", ["rus:Wrong"], ["eng:Good|Signs"])
+    before = stream_bytes(movie, "0:a:0", "adts")
+    (tmp_path / ".source").write_text(
+        '[torrent]\nname="Release"\ncomment="Studio A https://tracker.invalid magnet:?secret"\n'
+    )
+    answer(monkeypatch, "all", "e", "1", "Studio A", "y")
+
+    mkv.main([str(movie)])
+
+    assert tracks_in(movie) == [
+        ("audio", "rus", "Studio A"),
+        ("subtitles", "eng", "Good|Signs"),
+    ]
+    assert stream_bytes(movie, "0:a:0", "adts") == before
+    out = capsys.readouterr().out
+    assert "Release" in out and "tracker.invalid" not in out and "magnet:" not in out
+
+
+@needs_tools
+def test_reversed_unnamed_dubs_are_chosen_and_credited_locally(tmp_path, monkeypatch):
+    first = make_mkv(tmp_path / "1.mkv", ["rus", "rus"], [])
+    second = tmp_path / "2.mkv"
+    subprocess.run(
+        ["mkvmerge", "-o", str(second), "--track-order", "0:0,0:2,0:1", str(first)],
+        check=True,
+    )
+    dub = stream_bytes(first, "0:a:0", "adts")
+    assert (
+        stream_bytes(second, "0:a:0", "adts")
+        != dub
+        == stream_bytes(second, "0:a:1", "adts")
+    )
+    answer(monkeypatch, "1", "1", "2", "e", "1 2", "Studio", "Studio", "y")
+
+    mkv.main([str(tmp_path)])
+
+    for movie in (first, second):
+        assert tracks_in(movie) == [("audio", "rus", "Studio")]
+        assert stream_bytes(movie, "0:a:0", "adts") == dub
+
+
+@needs_tools
+def test_standalone_strip_rejects_wrong_streams_before_replacing(tmp_path, monkeypatch):
+    movie = make_mkv(tmp_path / "A.mkv", ["rus", "jpn"], [])
+    before = movie.read_bytes()
+
+    def bad_output(command, report):
+        Path(command[command.index("-o") + 1]).write_bytes(before)
+        return ""
+
+    monkeypatch.setattr(mkv, "run_with_progress", bad_output)
+    answer(monkeypatch, "1", "y")
+
+    code = mkv.main([str(movie)])
+
+    assert code == 1
+    assert movie.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [movie]
+
+
+@needs_tools
+def test_standalone_strip_never_overwrites_a_replaced_source(tmp_path, monkeypatch):
+    movie = make_mkv(tmp_path / "A.mkv", ["rus", "eng"], [])
+    remux = mkv.run_with_progress
+
+    def replace_during_remux(command, report):
+        result = remux(command, report)
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"new download")
+        replacement.replace(movie)
+        return result
+
+    monkeypatch.setattr(mkv, "run_with_progress", replace_during_remux)
+    answer(monkeypatch, "1", "y")
+
+    code = mkv.main([str(movie)])
+
+    assert code == 1
+    assert movie.read_bytes() == b"new download"
+    assert list(tmp_path.iterdir()) == [movie]
+
+
+@needs_tools
+def test_a_source_changed_during_review_is_never_stripped(tmp_path, monkeypatch):
+    movie = make_mkv(tmp_path / "movie.mkv", ["eng", "jpn"], [])
+    newer = movie.read_bytes() + b"more data after scan"
+    ask = mkv.ask_text
+
+    def change_during_review(*args, **kwargs):
+        movie.write_bytes(newer)
+        return ask(*args, **kwargs)
+
+    monkeypatch.setattr(mkv, "ask_text", change_during_review)
+    answer(monkeypatch, "1", "y")
+
+    code = mkv.main([str(movie)])
+
+    assert code == 1
+    assert movie.read_bytes() == newer
+
+
+@needs_tools
+def test_a_missing_second_selected_dub_is_reviewed_once(tmp_path, monkeypatch, capsys):
+    complete = make_mkv(tmp_path / "1.mkv", ["rus:Main", "rus:Second", "eng"], [])
+    others = [
+        make_mkv(tmp_path / f"{number}.mkv", ["rus:Main", "rus:Other", "eng"], [])
+        for number in (2, 3)
+    ]
+    before = [p.read_bytes() for p in others]
+    answer(monkeypatch, "1", "1 2", "", "y")
+
+    code = mkv.main([str(tmp_path)])
+
+    assert code == 0
+    assert tracks_in(complete) == [("audio", "rus", "Main"), ("audio", "rus", "Second")]
+    assert [p.read_bytes() for p in others] == before
+    assert capsys.readouterr().out.count("no Second in audio rus") == 1

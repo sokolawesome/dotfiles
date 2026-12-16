@@ -5,7 +5,7 @@ import argparse
 import re
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -22,12 +22,13 @@ from _common import (
     run_cli,
     show_panel,
 )
+from _media_files import fingerprint, preserve_files, publish_files, sync_path
 from _mkv import (
     MkvError,
     Selection,
     Track,
-    TrackPicks,
     describe_missing,
+    edit_credits,
     files_with_progress,
     find_tool,
     format_size,
@@ -36,7 +37,7 @@ from _mkv import (
     select_tracks,
     size_of,
 )
-from _prompts import Option, ask_text, choose_many, choose_one, confirm
+from _prompts import Option, ask_text, choose_one
 
 UNSAFE_IN_NAMES = re.compile(r"[/\x00]")
 SKIP = "skip"
@@ -61,7 +62,8 @@ class FilePlan:
     path: Path
     outputs: tuple[Output, ...]
     missing: tuple[Selection, ...] = ()
-    overwrite: frozenset[Path] = frozenset()
+    overwrite: dict[Path, tuple[int, ...]] = field(default_factory=dict)
+    original: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -79,36 +81,8 @@ def key_of(track: Track) -> tuple[str, str, str]:
     return (track.kind, track.language, track.name)
 
 
-def name_problem(name: str) -> str | None:
-    if "/" in name:
-        return "a name can't contain '/'"
-    return None
-
-
-def ask_for_names(picks: list[TrackPicks]) -> dict[tuple[str, str, str], str]:
-    counts = Counter(
-        key for pick in picks for key in dict.fromkeys(map(key_of, pick.tracks))
-    )
-    if not counts:
-        return {}
-    options = [
-        Option(key, (key[0], key[1], key[2] or "unnamed"), plural(count, "file"))
-        for key, count in counts.items()
-    ]
-    return {
-        key: ask_text(
-            f"new name for {key[0]} {key[1]} {key[2] or 'unnamed'}",
-            key[2],
-            check=name_problem,
-        )
-        for key in choose_many("rename which tracks", options)
-    }
-
-
-def output_path(movie: Path, track: Track, label: str, tagged: bool) -> Path:
+def output_path(movie: Path, track: Track, label: str) -> Path:
     parts = [movie.stem, track.language, UNSAFE_IN_NAMES.sub("-", label).strip()]
-    if tagged:
-        parts.append(str(track.track_id))
     stem = ".".join(part for part in parts if part)
     return movie.with_name(f"{stem}.{track.extension}")
 
@@ -117,14 +91,18 @@ def outputs_for(
     movie: Path, tracks: Sequence[Track], names: dict[tuple[str, str, str], str]
 ) -> tuple[Output, ...]:
     labels = [names.get(key_of(track), track.name) for track in tracks]
-    plain = [
-        output_path(movie, track, label, False) for track, label in zip(tracks, labels)
-    ]
+    plain = [output_path(movie, track, label) for track, label in zip(tracks, labels)]
     taken = Counter(plain)
-    return tuple(
-        Output(track, output_path(movie, track, label, taken[path] > 1))
-        for track, label, path in zip(tracks, labels, plain)
-    )
+    outputs = []
+    for track, path in zip(tracks, plain):
+        if taken[path] > 1:
+            candidate = path
+            while candidate in taken:
+                candidate = candidate.with_suffix(f".{track.track_id}{path.suffix}")
+            taken[candidate] = 1
+            path = candidate
+        outputs.append(Output(track, path))
+    return tuple(outputs)
 
 
 def build_path_table(paths: list[Path]) -> Table:
@@ -148,13 +126,13 @@ def ask_about_existing(paths: list[Path]) -> str:
 
 
 def resolve_existing(plans: list[FilePlan]) -> list[FilePlan] | None:
-    present = frozenset(
-        path
+    present = {
+        path: fingerprint(path, allow_link=True)
         for plan in plans
         for output in plan.outputs
         for path in output.paths
         if path.exists(follow_symlinks=False)
-    )
+    }
     if not present:
         return plans
     decision = ask_about_existing(sorted(present))
@@ -166,7 +144,9 @@ def resolve_existing(plans: list[FilePlan]) -> list[FilePlan] | None:
         replace(
             plan,
             outputs=tuple(
-                output for output in plan.outputs if present.isdisjoint(output.paths)
+                output
+                for output in plan.outputs
+                if present.keys().isdisjoint(output.paths)
             ),
         )
         for plan in plans
@@ -186,11 +166,12 @@ def build_plan_table(plans: list[FilePlan]) -> Table:
         for output in plan.outputs:
             note = (
                 "[warning]overwrite[/]"
-                if not plan.overwrite.isdisjoint(output.paths)
+                if not plan.overwrite.keys().isdisjoint(output.paths)
                 else ""
             )
-            table.add_row(heading, output.track.kind, escape(output.path.name), note)
-            heading = ""
+            for path in output.paths:
+                table.add_row(heading, output.track.kind, escape(path.name), note)
+                heading = ""
         if plan.missing:
             table.add_row(
                 "", "", f"[dim]missing: {escape(describe_missing(plan.missing))}[/]", ""
@@ -211,26 +192,32 @@ def extract_command(plan: FilePlan, mkvextract: str, temp_dir: Path) -> list[str
 
 
 def move_out(plan: FilePlan, temp_dir: Path) -> tuple[Path, ...]:
-    absent = [
-        output.path.name
-        for output in plan.outputs
-        if not (temp_dir / output.path.name).is_file()
-    ]
-    if absent:
-        raise MkvError(f"mkvextract did not write {', '.join(absent)}")
-    targets = [plan.path.with_name(file.name) for file in sorted(temp_dir.iterdir())]
+    targets = tuple(path for output in plan.outputs for path in output.paths)
+    staged = {}
     for target in targets:
+        path = temp_dir / target.name
+        if not path.is_file() or not path.stat().st_size:
+            raise MkvError(f"mkvextract did not write a usable {target.name}")
         if target not in plan.overwrite and target.exists(follow_symlinks=False):
             raise MkvError(f"{target.name} already exists")
-    for target in targets:
-        (temp_dir / target.name).replace(target)
-    return tuple(targets)
+        sync_path(path)
+        staged[target] = path, fingerprint(path)
+    approved = plan.overwrite.keys() & set(targets)
+    with preserve_files(approved):
+        for target in approved:
+            if fingerprint(target, allow_link=True) != plan.overwrite[target]:
+                raise MkvError(f"output changed since review: {target}")
+            target.unlink()
+        with publish_files(staged):
+            return targets
 
 
 def extract_one(
     plan: FilePlan, mkvextract: str, report: Callable[[int], object] | None = None
 ) -> ExtractResult:
     try:
+        if plan.original and fingerprint(plan.path) != plan.original:
+            raise MkvError(f"source changed: {plan.path}")
         with TemporaryDirectory(dir=plan.path.parent, prefix=".extracting-") as folder:
             temp_dir = Path(folder)
             command = extract_command(plan, mkvextract, temp_dir)
@@ -238,7 +225,7 @@ def extract_one(
             if failure:
                 return ExtractResult(plan.path, (), failure)
             return ExtractResult(plan.path, move_out(plan, temp_dir))
-    except (OSError, MkvError) as error:
+    except (OSError, ValueError, MkvError) as error:
         return ExtractResult(plan.path, (), str(error))
 
 
@@ -292,40 +279,51 @@ def main(argv: list[str] | None = None) -> int:
         mkvmerge = find_tool("mkvmerge")
         mkvextract = find_tool("mkvextract")
         picks = select_tracks(args.paths, mkvmerge, "extract which tracks")
-    except MkvError as error:
+    except (OSError, ValueError, MkvError) as error:
         print_error(str(error))
         return 1
     if not picks:
         return 0
 
-    names = ask_for_names(picks)
-    plans = [
-        FilePlan(
-            pick.scan.path,
-            outputs_for(pick.scan.path, pick.tracks, names),
-            pick.missing,
-        )
-        for pick in picks
-    ]
+    while True:
+        picks = edit_credits(picks)
+        plans = [
+            FilePlan(
+                pick.path,
+                outputs_for(pick.path, pick.keep, {}),
+                pick.missing,
+                original=pick.original,
+            )
+            for pick in picks
+        ]
 
-    plans = resolve_existing(plans)
-    if plans is None:
-        print_cancelled()
-        return 1
+        try:
+            plans = resolve_existing(plans)
+        except (OSError, ValueError) as error:
+            print_error(str(error))
+            return 1
+        if plans is None:
+            print_cancelled()
+            return 1
 
-    show_panel(build_plan_table(plans), "plan")
+        show_panel(build_plan_table(plans), "plan")
 
-    working = [plan for plan in plans if plan.outputs]
-    if not working:
-        console.print("[success]nothing to extract[/]")
-        return 0
+        working = [plan for plan in plans if plan.outputs]
+        if not working:
+            console.print("[success]nothing to extract[/]")
+            return 0
 
-    tracks = sum(len(plan.outputs) for plan in working)
-    if not confirm(
-        f"extract {plural(tracks, 'track')} from {plural(len(working), 'file')}?"
-    ):
-        print_cancelled()
-        return 1
+        tracks = sum(len(plan.outputs) for plan in working)
+        action = ask_text(
+            f"extract {plural(tracks, 'track')} from {plural(len(working), 'file')}? e edit names, y apply, enter cancel",
+            required=False,
+        ).casefold()
+        if action == "e":
+            continue
+        if action not in ("y", "yes"):
+            print_cancelled()
+            return 1
+        break
 
     results = extract_all(working, mkvextract)
     failures = sum(1 for result in results if result.error)

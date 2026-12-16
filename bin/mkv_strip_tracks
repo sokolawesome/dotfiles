@@ -13,21 +13,19 @@ from rich.table import Table
 from _common import (
     console,
     notify,
-    plain_table,
     plural,
     print_cancelled,
     print_error,
     run_cli,
     show_panel,
 )
+from _media_files import fingerprint, sync_path
 from _mkv import (
     AUDIO,
-    SELECTABLE_TYPES,
-    SUBTITLES,
     MkvError,
-    Selection,
     Track,
-    describe_missing,
+    build_plan_table,
+    edit_credits,
     files_with_progress,
     find_tool,
     format_size,
@@ -35,11 +33,11 @@ from _mkv import (
     run_with_progress,
     select_tracks,
     size_of,
+    strip_command,
+    verify_streams,
 )
-from _prompts import confirm
-
-MKVMERGE_FLAGS = {AUDIO: "--audio-tracks", SUBTITLES: "--subtitle-tracks"}
-MKVMERGE_DROP_FLAGS = {AUDIO: "--no-audio", SUBTITLES: "--no-subtitles"}
+from _mkv import StripPlan as FilePlan
+from _prompts import ask_text
 
 
 @dataclass(frozen=True)
@@ -54,41 +52,13 @@ class StripResult:
         return self.before - self.after
 
 
-@dataclass(frozen=True)
-class FilePlan:
-    path: Path
-    keep: tuple[Track, ...]
-    missing: tuple[Selection, ...]
-    tracks: tuple[Track, ...] = ()
-
-    def ids_for(self, kind: str) -> list[int]:
-        return [track.track_id for track in self.keep if track.kind == kind]
-
-    @property
-    def changes_file(self) -> bool:
-        return any(
-            set(self.ids_for(kind))
-            != {track.track_id for track in self.tracks if track.kind == kind}
-            for kind in SELECTABLE_TYPES
-        )
-
-
-def strip_command(plan: FilePlan, mkvmerge: str, output: Path) -> list[str]:
-    command = [mkvmerge, "-o", str(output)]
-    for kind in SELECTABLE_TYPES:
-        ids = plan.ids_for(kind)
-        if ids:
-            command += [MKVMERGE_FLAGS[kind], ",".join(str(i) for i in ids)]
-        else:
-            command.append(MKVMERGE_DROP_FLAGS[kind])
-    command.append(str(plan.path))
-    return command
-
-
 def strip_one(
     plan: FilePlan, mkvmerge: str, report: Callable[[int], object] | None = None
 ) -> tuple[bool, str]:
     try:
+        original = fingerprint(plan.path)
+        if plan.original and plan.original != original:
+            raise MkvError(f"source changed: {plan.path}")
         with TemporaryDirectory(dir=plan.path.parent, prefix=".stripping-") as folder:
             output = Path(folder) / "output.mkv"
             failure = run_with_progress(strip_command(plan, mkvmerge, output), report)
@@ -96,47 +66,15 @@ def strip_one(
                 return False, failure
             if not output.is_file() or not output.stat().st_size:
                 return False, "mkvmerge produced no usable output file"
+            sync_path(output)
+            if plan.tracks:
+                verify_streams(plan, output, mkvmerge)
+            if fingerprint(plan.path) != original:
+                raise MkvError(f"source changed: {plan.path}")
             output.replace(plan.path)
-    except OSError as error:
+    except (OSError, MkvError, ValueError) as error:
         return False, str(error)
     return True, ""
-
-
-def track_summary(tracks: list[Track]) -> str:
-    return ", ".join(f"{track.language} {track.label}" for track in tracks) or "-"
-
-
-def plan_signature(plan: FilePlan) -> tuple:
-    kept = tuple((track.kind, track.language, track.name) for track in plan.keep)
-    missing = tuple((selection.kind, selection.language) for selection in plan.missing)
-    return kept, missing, plan.changes_file
-
-
-def build_plan_table(plans: list[FilePlan]) -> Table:
-    groups: dict[tuple, list[FilePlan]] = {}
-    for plan in plans:
-        groups.setdefault(plan_signature(plan), []).append(plan)
-
-    table = plain_table()
-    table.add_column(overflow="ellipsis", ratio=1, min_width=24)
-    table.add_column(overflow="ellipsis")
-    table.add_column(overflow="ellipsis")
-    table.add_column(overflow="fold")
-    for members in groups.values():
-        first = members[0]
-        heading = first.path.name if len(members) == 1 else f"{len(members)} files"
-        audio = track_summary([track for track in first.keep if track.kind == AUDIO])
-        subs = track_summary([track for track in first.keep if track.kind == SUBTITLES])
-        if not first.changes_file:
-            note = "[dim]nothing to strip[/]"
-        elif first.missing:
-            note = f"[dim]missing: {escape(describe_missing(first.missing))}[/]"
-        else:
-            note = "[dim]clean[/]"
-        table.add_row(
-            escape(heading), f"audio {escape(audio)}", f"subs {escape(subs)}", note
-        )
-    return table
 
 
 def strip_all(plans: list[FilePlan], mkvmerge: str) -> list[StripResult]:
@@ -196,28 +134,41 @@ def main(argv: list[str] | None = None) -> int:
     try:
         mkvmerge = find_tool("mkvmerge")
         picks = select_tracks(args.paths, mkvmerge, "keep which tracks")
-    except MkvError as error:
+    except (OSError, ValueError, MkvError) as error:
         print_error(str(error))
         return 1
     if not picks:
         return 0
 
-    plans = [
-        FilePlan(pick.scan.path, pick.tracks, pick.missing, pick.scan.tracks)
-        for pick in picks
-    ]
-    show_panel(build_plan_table(plans), "plan")
-
-    changing = [plan for plan in plans if plan.changes_file]
-    if not changing:
-        console.print(
-            "[success]nothing to strip[/], every file already has only the picked tracks"
-        )
-        return 0
-
-    if not confirm(f"strip {len(changing)} file(s)?"):
-        print_cancelled()
-        return 1
+    plans = picks
+    while True:
+        show_panel(build_plan_table(plans), "plan")
+        changing = [plan for plan in plans if plan.changes_file]
+        removed_audio: list[Track] = [
+            t
+            for plan in changing
+            if not plan.ids_for(AUDIO)
+            for t in plan.tracks
+            if t.kind == AUDIO
+        ]
+        warning = " and remove all audio where marked" if removed_audio else ""
+        try:
+            action = ask_text(
+                f"e edit credits, y replace {len(changing)} file(s){warning}, enter cancel",
+                required=False,
+            ).casefold()
+        except EOFError:
+            action = ""
+        if action == "e":
+            plans = edit_credits(plans)
+            continue
+        if not changing:
+            console.print("[success]nothing to strip[/]")
+            return 0
+        if action not in ("y", "yes"):
+            print_cancelled()
+            return 1
+        break
 
     results = strip_all(changing, mkvmerge)
     failures = sum(1 for result in results if result.error)

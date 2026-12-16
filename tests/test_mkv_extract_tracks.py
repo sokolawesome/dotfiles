@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -115,7 +116,7 @@ def test_skipping_every_track_has_nothing_to_extract(tmp_path, monkeypatch, caps
 @needs_tools
 def test_two_unnamed_tracks_in_one_language_get_their_ids(tmp_path, monkeypatch):
     make_mkv(tmp_path / "a.mkv", audio=["rus", "rus"], subtitles=[])
-    answer(monkeypatch, "1", "", "y")
+    answer(monkeypatch, "1", "", "", "y")
 
     mkv.main([str(tmp_path)])
 
@@ -363,3 +364,196 @@ echo '{"container":{"recognized":true},"tracks":[{"type":"subtitles","id":3,
     else:
         assert subtitle.read_bytes() == b"new"
         assert index.read_bytes() == b"index"
+
+
+@needs_tools
+def test_extracting_before_or_after_renaming_preserves_distinct_audio(
+    tmp_path, monkeypatch
+):
+    rename = load_module("rename_episodes")
+    before = tmp_path / "before"
+    after = tmp_path / "after"
+    before.mkdir()
+    after.mkdir()
+    donor = make_mkv(before / "Show - 01.mkv", ["rus", "rus"], [])
+    original = donor.read_bytes()
+    expected = {
+        f"S01E01.rus.{i + 1}.aac": stream_bytes(donor, f"0:a:{i}", "adts")
+        for i in range(2)
+    }
+    assert len(set(expected.values())) == 2
+    (after / donor.name).write_bytes(original)
+
+    for folder in (before, after):
+        steps = ["extract", "rename"] if folder == before else ["rename", "extract"]
+        for step in steps:
+            if step == "rename":
+                answer(monkeypatch, "y")
+                assert rename.main(["-s", "1", str(folder)]) == 0
+            else:
+                answer(monkeypatch, "1", "", "", "y")
+                assert mkv.main([str(folder)]) == 0
+            assert next(folder.glob("*.mkv")).read_bytes() == original
+
+    for folder in (before, after):
+        assert {p.name: p.read_bytes() for p in folder.glob("*.aac")} == expected
+
+
+@needs_tools
+def test_names_can_be_corrected_from_the_extraction_preview(tmp_path, monkeypatch):
+    donor = make_mkv(tmp_path / "A.mkv", ["rus:Wrong"], [])
+    before = donor.read_bytes()
+    audio = stream_bytes(donor, "0:a:0", "adts")
+    answer(monkeypatch, "1", "", "e", "1", "Right", "y")
+
+    mkv.main([str(donor)])
+
+    assert donor.read_bytes() == before
+    assert (tmp_path / "A.rus.Right.aac").read_bytes() == audio
+    assert not (tmp_path / "A.rus.Wrong.aac").exists()
+
+
+def test_a_vobsub_without_its_index_is_not_published(tmp_path):
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"donor")
+    tool = tmp_path / "mkvextract"
+    tool.write_text('#!/bin/sh\nprintf partial > "${3#*:}"\n')
+    tool.chmod(0o700)
+    plan = mkv.FilePlan(
+        movie, (mkv.Output(track(codec="S_VOBSUB"), tmp_path / "movie.rus.sub"),)
+    )
+
+    result = mkv.extract_one(plan, str(tool))
+
+    assert "movie.rus.idx" in result.error
+    assert movie.read_bytes() == b"donor"
+    assert set(tmp_path.iterdir()) == {movie, tool}
+
+
+@needs_tools
+def test_numeric_track_titles_cannot_collide_with_duplicate_suffixes(
+    tmp_path, monkeypatch
+):
+    movie = make_mkv(tmp_path / "Show.mkv", ["rus", "rus", "rus:1"], [])
+    donor = movie.read_bytes()
+    expected = {stream_bytes(movie, f"0:a:{i}", "adts") for i in range(3)}
+    answer(monkeypatch, "1", "all", "", "", "y")
+
+    code = mkv.main([str(movie)])
+
+    assert code == 0
+    assert {p.read_bytes() for p in tmp_path.glob("*.aac")} == expected
+    assert movie.read_bytes() == donor
+
+
+def test_extraction_never_clobbers_a_file_created_during_publication(
+    tmp_path, monkeypatch, vobsub_extractor
+):
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"donor")
+    sub = tmp_path / "movie.rus.sub"
+    plan = mkv.FilePlan(movie, (mkv.Output(track(codec="S_VOBSUB"), sub),))
+    replace = Path.replace
+    link = os.link
+
+    def race(operation):
+        def publish(source, target, *args, **kwargs):
+            if target == sub and not sub.exists():
+                sub.write_bytes(b"other writer")
+            return operation(source, target, *args, **kwargs)
+
+        return publish
+
+    monkeypatch.setattr("pathlib.Path.replace", race(replace))
+    monkeypatch.setattr("os.link", race(link))
+
+    result = mkv.extract_one(plan, str(vobsub_extractor))
+
+    assert sub.read_bytes() == b"other writer"
+    assert result.error
+    assert movie.read_bytes() == b"donor"
+    assert not sub.with_suffix(".idx").exists()
+
+
+def test_overwriting_a_pair_rolls_back_if_the_second_publish_fails(
+    tmp_path, monkeypatch, vobsub_extractor
+):
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"donor")
+    sub = tmp_path / "movie.rus.sub"
+    idx = sub.with_suffix(".idx")
+    sub.write_bytes(b"old sub")
+    idx.write_bytes(b"old index")
+    plan = mkv.FilePlan(
+        movie,
+        (mkv.Output(track(codec="S_VOBSUB"), sub),),
+    )
+    answer(monkeypatch, "overwrite")
+    [plan] = mkv.resolve_existing([plan])
+    replace = Path.replace
+    link = os.link
+    published = []
+
+    def interrupt(operation):
+        def publish(source, target, *args, **kwargs):
+            if target in (idx, sub):
+                published.append(target)
+                if len(published) == 2:
+                    raise OSError("failed second write")
+            return operation(source, target, *args, **kwargs)
+
+        return publish
+
+    monkeypatch.setattr("pathlib.Path.replace", interrupt(replace))
+    monkeypatch.setattr("os.link", interrupt(link))
+
+    result = mkv.extract_one(plan, str(vobsub_extractor))
+
+    assert result.error
+    assert sub.read_bytes() == b"old sub"
+    assert idx.read_bytes() == b"old index"
+    assert movie.read_bytes() == b"donor"
+    assert set(tmp_path.iterdir()) == {movie, sub, idx, vobsub_extractor}
+
+
+@needs_tools
+def test_overwrite_permission_does_not_extend_to_a_newer_file(tmp_path, monkeypatch):
+    donor = make_mkv(tmp_path / "Movie.mkv", ["rus"], [])
+    before = donor.read_bytes()
+    output = tmp_path / "Movie.rus.aac"
+    output.write_bytes(b"approved")
+    extract = mkv.run_with_progress
+
+    def concurrent_writer(command, report):
+        result = extract(command, report)
+        output.write_bytes(b"newer file")
+        return result
+
+    monkeypatch.setattr(mkv, "run_with_progress", concurrent_writer)
+    answer(monkeypatch, "1", "", "overwrite", "y")
+
+    code = mkv.main([str(donor)])
+
+    assert code == 1
+    assert output.read_bytes() == b"newer file"
+    assert donor.read_bytes() == before
+
+
+def test_an_empty_extraction_cannot_replace_existing_track(tmp_path, monkeypatch):
+    donor = tmp_path / "Donor.mkv"
+    donor.write_bytes(b"donor")
+    old = tmp_path / "Donor.rus.ass"
+    old.write_bytes(b"previous")
+    plan = mkv.FilePlan(donor, (mkv.Output(track(), old),))
+    answer(monkeypatch, "overwrite")
+    [plan] = mkv.resolve_existing([plan])
+    tool = tmp_path / "mkvextract"
+    tool.write_text('#!/bin/sh\n: > "${3#*:}"\n')
+    tool.chmod(0o700)
+
+    result = mkv.extract_one(plan, str(tool))
+
+    assert result.error
+    assert donor.read_bytes() == b"donor"
+    assert old.read_bytes() == b"previous"
+    assert set(tmp_path.iterdir()) == {tool, old, donor}

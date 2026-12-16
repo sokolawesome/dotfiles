@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 import _mkv as mkv
+from conftest import answer
 from mkv_files import needs_tools
 
 
@@ -165,3 +166,23 @@ def test_sizes_format_in_binary_units():
     assert mkv.format_size(512) == "512 B"
     assert mkv.format_size(3 * 1024**2) == "3.00 MiB"
     assert mkv.format_size(-2 * 1024**3) == "-2.00 GiB"
+
+
+def test_equivalent_replacements_are_asked_once_even_when_ids_change(
+    monkeypatch, capsys
+):
+    selected = mkv.Track("audio", 1, "rus", "ru", "Dub", "A_AAC")
+    alternatives = [mkv.Track("audio", i, "eng", "en", "Main", "A_AAC") for i in (1, 2)]
+    scans = [
+        mkv.FileScan(Path("1.mkv"), (selected,)),
+        *(
+            mkv.FileScan(Path(f"{i}.mkv"), (track,))
+            for i, track in enumerate(alternatives, 2)
+        ),
+    ]
+    answer(monkeypatch, "1", "1", "1")
+
+    plans = mkv.pick_tracks(scans, "keep which tracks")
+
+    assert [plan.keep for plan in plans] == [(selected,), *((t,) for t in alternatives)]
+    assert capsys.readouterr().out.count("no rus audio") == 1

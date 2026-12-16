@@ -40,7 +40,7 @@ STYLE = Style.from_dict(
     }
 )
 
-MULTIPLE_HELP = "↑↓ move · space toggle · a all · enter confirm"
+MULTIPLE_HELP = "↑↓ move · space toggle · a all shown · enter confirm"
 SINGLE_HELP = "↑↓ move · enter select"
 REQUIRED_WARNING = "pick at least one"
 REQUIRED_ANSWER = "an answer is required"
@@ -232,7 +232,10 @@ def numbered_table[T](options: Sequence[Option[T]]) -> Table:
 def typed_picks[T](
     options: Sequence[Option[T]], checked: set[int], required: bool
 ) -> list[int]:
-    shortcuts = {"all": list(range(len(options)))}
+    shortcuts = {
+        "all": list(range(len(options))),
+        "all shown": list(range(len(options))),
+    }
     if checked or not required:
         shortcuts[""] = sorted(checked)
     if not required:
@@ -385,3 +388,26 @@ def confirm(question: str) -> bool:
         if not message:
             return CONFIRM_ANSWERS[answer.casefold()]
         console.print(f"[failure]{message}[/]")
+
+
+def searchable[T](title: str, options: list[Option[T]], default: int = 0) -> T:
+    """Narrow a long menu by any part of the displayed name."""
+    matches = options
+    while True:
+        choices = [
+            Option(index, (option.text,)) for index, option in enumerate(matches)
+        ]
+        choices.append(Option(-1, ("search by name",)))
+        index = choose_one(title, choices, default)
+        if index >= 0:
+            return matches[index].value
+        query = ask_text(
+            "search, enter for all",
+            completions=[o.text for o in options],
+            required=False,
+        )
+        matches = [o for o in options if query.casefold() in o.text.casefold()]
+        if not matches:
+            console.print("[warning]no matches[/]")
+            matches = options
+        default = 0
