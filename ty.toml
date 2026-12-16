@@ -9,6 +9,7 @@ include = [
   "bin/mkv_extract_tracks",
   "bin/mkv_strip_tracks",
   "bin/organize_media",
+  "bin/prepare_media",
   "bin/rename_episodes",
   "bin/rename_manga",
   "homelab/save_source",

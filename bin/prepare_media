@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""Review and move one completed download into a movie or season library."""
+
+import argparse
+import re
+import tomllib
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from rich.markup import escape
+from rich_argparse import RichHelpFormatter
+
+from _common import console, print_cancelled, print_error, run_cli
+from _companions import Companion, companions, edit_external, edit_matches
+from _episodes import (
+    TRACK_SUFFIXES,
+    VIDEO_SUFFIXES,
+    ask_first,
+    classify,
+    detect_season,
+    episode_stem,
+    number_problem,
+    scan_media_files,
+)
+from _library import (
+    MOVIE,
+    SHOW,
+    OrganizeMediaError,
+    ShowFolder,
+    ask_title_id,
+    check_no_twin,
+    check_season_number,
+    check_stem,
+    check_title,
+    check_tvdb_id,
+    check_year,
+    existing_seasons,
+    find_show_directories,
+    main_directory_for,
+    pad_season,
+    plan_seasons,
+    problem_from,
+)
+from _media_files import fingerprint
+from _media_move import Batch, Library, Move, apply
+from _mkv import (
+    MkvError,
+    StripPlan,
+    edit_credits,
+    find_tool,
+    grouped_plans,
+    pick_tracks,
+    probe_all,
+    track_changes,
+    track_description,
+    union_of,
+)
+from _prompts import Option, ask_text, choose_many, choose_one, searchable
+
+DEFAULTS = {
+    "movies": {
+        "anime movies": "/mnt/hdd/anime/movies",
+        "animated movies": "/mnt/hdd/animation/movie",
+        "movies": "/mnt/hdd/movies",
+    },
+    "series": {
+        "anime series": "/mnt/hdd/anime/series",
+        "animated series": "/mnt/hdd/animation/series",
+        "tv shows": "/mnt/hdd/tv shows",
+    },
+}
+
+
+def absolute(value: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"expected an absolute path: {value}")
+    return path
+
+
+def settings() -> tuple[Path, list[Library]]:
+    config = Path.home() / ".config/prepare_media.toml"
+    data = tomllib.loads(config.read_text()) if config.exists() else {}
+    inbox = absolute(data.get("inbox", "~/media"))
+    mount = absolute(data.get("mount", "/mnt/hdd"))
+    libraries = []
+    for section, mode in (("movies", MOVIE), ("series", SHOW)):
+        paths = data.get(section, DEFAULTS[section])
+        if not isinstance(paths, dict):
+            raise TypeError(f"expected a table for {section}")
+        for label, value in paths.items():
+            libraries.append(Library(label, mode, absolute(value), mount))
+    if not libraries:
+        raise ValueError("no libraries configured")
+    return inbox, libraries
+
+
+def download(inbox: Path, argument: Path | None) -> Path:
+    if argument is None and inbox.is_dir():
+        choices = [
+            p
+            for p in sorted(inbox.iterdir())
+            if not p.is_symlink()
+            and not p.name.startswith(".")
+            and (p.is_dir() or p.suffix.lower() in VIDEO_SUFFIXES)
+        ]
+        if choices:
+            default = next(
+                (i for i, p in enumerate(choices) if Path.cwd().is_relative_to(p)), 0
+            )
+            argument = searchable(
+                "which completed download?",
+                [Option(p, (p.name,)) for p in choices],
+                default,
+            )
+    if argument is None:
+        argument = Path(ask_text("completed download path"))
+    path = argument.expanduser().absolute()
+    if any(p.is_symlink() for p in (path, *path.parents)) or path.name.startswith("."):
+        raise ValueError(f"hidden or linked download: {path}")
+    path = path.resolve(strict=True)
+    if path == inbox.resolve() or inbox.resolve().is_relative_to(path):
+        raise ValueError("select one download inside the inbox")
+    if not path.is_dir() and path.suffix.lower() not in VIDEO_SUFFIXES:
+        raise ValueError(f"expected a video or release directory: {path}")
+    return path
+
+
+INCOMPLETE = (".!qb", ".part", ".crdownload")
+
+
+def incomplete(path: Path) -> bool:
+    if path.name.lower().endswith(INCOMPLETE):
+        return True
+    if path.is_dir():
+        for _, folders, names in path.walk():
+            folders[:] = [name for name in folders if not name.startswith(".")]
+            if any(
+                name.lower().endswith(INCOMPLETE)
+                for name in (*folders, *names)
+                if not name.startswith(".")
+            ):
+                return True
+    return False
+
+
+def overlaps_library(source: Path, libraries: list[Library]) -> bool:
+    return any(
+        source.is_relative_to(lib.root) or lib.root.is_relative_to(source)
+        for lib in libraries
+    )
+
+
+def discover(source: Path) -> tuple[list[Path], list[Path]]:
+    if source.is_file():
+        prefix = source.stem.casefold() + "."
+        siblings = [
+            p.stem.casefold() + "."
+            for p in source.parent.iterdir()
+            if p.suffix.lower() in VIDEO_SUFFIXES
+            and p.stem.casefold().startswith(prefix)
+        ]
+        return [source], sorted(
+            p
+            for p in source.parent.iterdir()
+            if p.name.casefold().startswith(prefix)
+            and not p.name.casefold().startswith(tuple(siblings))
+            and p.suffix.lower() in TRACK_SUFFIXES
+            and not p.is_symlink()
+            and p.is_file()
+        )
+    paths = scan_media_files(source)
+    videos = [p for p in paths if p.suffix.lower() in VIDEO_SUFFIXES]
+    if not videos:
+        raise ValueError(f"no videos in {source}")
+    return videos, [p for p in paths if p.suffix.lower() in TRACK_SUFFIXES]
+
+
+@dataclass(frozen=True)
+class Destination:
+    library: Library
+    title: ShowFolder
+    season: str = ""
+    folder: Path | None = None
+
+    @property
+    def directories(self) -> tuple[Path, ...]:
+        return (self.title.path, self.folder) if self.folder else (self.title.path,)
+
+
+def choose_title(library: Library) -> ShowFolder:
+    root = library.root
+    titles = find_show_directories(root)
+    chosen = None
+    if titles:
+        options: list[Option[ShowFolder | None]] = [
+            Option(None, (f"create a new {library.mode}",))
+        ]
+        options.extend(Option(t, (t.path.name,)) for t in titles)
+        chosen = searchable(f"which {library.mode}?", options)
+    if chosen:
+        name, year = chosen.name, chosen.year
+        check_title(name)
+        check_year(year)
+    else:
+        name = ask_text("title", check=problem_from(check_title))
+        year = ask_text("year", check=problem_from(check_year))
+        chosen = next(
+            (
+                t
+                for t in titles
+                if t.name.casefold() == name.casefold() and t.year == year
+            ),
+            None,
+        )
+    if chosen:
+        check_tvdb_id(chosen.tvdb_id, [])
+        check_no_twin(root, chosen.name, chosen.year, chosen.tvdb_id)
+        console.print(escape(f"reuse {chosen.path.name}"))
+        return chosen
+    tvdb = ask_title_id(root, name, year)
+    return ShowFolder(main_directory_for(root, name, year, tvdb), name, year, tvdb)
+
+
+def choose_destination(
+    libraries: list[Library], source: Path, videos: list[Path]
+) -> Destination:
+    library = choose_one(
+        "which library?", [Option(lib, (lib.label, str(lib.root))) for lib in libraries]
+    )
+    library.check()
+    title = choose_title(library)
+    if library.mode == MOVIE:
+        return Destination(library, title)
+    existing = existing_seasons(title.path)
+    if existing:
+        console.print("existing " + ", ".join(f"season {e.number}" for e in existing))
+    episodes, _ = classify(videos, 0)
+    explicit = {ep.season for ep in episodes if ep.season}
+    suggestion = max((int(e.number) for e in existing), default=0) + 1
+    if not title.path.exists():
+        if len(explicit) == 1:
+            suggestion = int(next(iter(explicit)))
+        elif detected := detect_season(source.name):
+            suggestion = int(detected)
+
+    def season_problem(value: str) -> str | None:
+        if error := number_problem(value):
+            return error
+        if explicit and not any(
+            ep.season in (None, pad_season(int(value))) for ep in episodes
+        ):
+            return "season conflict, source seasons: " + ", ".join(sorted(explicit))
+        return None
+
+    season = pad_season(int(ask_text("season", str(suggestion), check=season_problem)))
+    for folder in existing:
+        if folder.number == season:
+            check_season_number(existing, season, folder.path)
+            check_tvdb_id(
+                folder.tvdb_id,
+                [title.tvdb_id, *(f.tvdb_id for f in existing if f != folder)],
+            )
+            return Destination(library, title, season, folder.path)
+    taken = [title.tvdb_id, *(e.tvdb_id for e in existing)]
+    tvdb = ask_text(
+        "season tvdb id", check=problem_from(lambda v: check_tvdb_id(v, taken))
+    )
+    plan = plan_seasons(title.path, [season], [tvdb])
+    return Destination(library, title, season, plan.seasons[0])
+
+
+def video_names(
+    dest: Destination, videos: list[Path], current: dict[Path, str]
+) -> dict[Path, str]:
+    if not dest.season:
+        video = (
+            videos[0]
+            if len(videos) == 1
+            else choose_one(
+                "which feature?",
+                [Option(p, (p.name,)) for p in videos],
+                default=next((i for i, p in enumerate(videos) if p in current), 0),
+            )
+        )
+        default = current.get(video, f"{dest.title.name} ({dest.title.year})")
+        return {
+            video: ask_text(
+                "movie filename without extension",
+                default,
+                check=problem_from(check_stem),
+            )
+        }
+    episodes, _ = classify(videos, 0)
+    candidates = []
+    for ep in episodes:
+        if ep.season and ep.season != dest.season:
+            print_error(
+                f"season conflict, skipping {ep.path.name} for season {dest.season}"
+            )
+        else:
+            candidates.append(ep)
+    if not candidates:
+        raise ValueError(f"no matching episodes for season {dest.season}")
+    checked = [
+        ep
+        for ep in candidates
+        if (
+            ep.path in current
+            if current
+            else not re.search(
+                r"(?i)(?:^|[ ._-])(sample|trailer|extras?)(?:$|[ ._-])", ep.path.stem
+            )
+        )
+    ]
+    if len(candidates) > 1 or not checked:
+        candidates = choose_many(
+            "which episodes?",
+            [Option(ep, (ep.path.name,)) for ep in candidates],
+            checked=checked,
+            required=True,
+        )
+    first = min(candidates, key=lambda ep: ep.number)
+    previous = current.get(first.path)
+    default = int(previous.split("E")[1]) if previous else None
+    return {
+        ep.path: episode_stem(dest.season, ep.number)
+        for ep in ask_first(candidates, default)
+    }
+
+
+def choose_tracks(videos: dict[Path, str]) -> tuple[str, list[StripPlan]]:
+    paths = [p for p in videos if p.suffix.lower() == ".mkv"]
+    if not paths:
+        return "", []
+    tool = find_tool("mkvmerge")
+    scans = probe_all(paths, tool)
+    for scan in scans:
+        if scan.error or not any(t.kind == "video" for t in scan.tracks):
+            raise MkvError(f"{scan.path}: {scan.error or 'no video track'}")
+    if not union_of(scans):
+        return tool, [StripPlan(s.path, (), (), s.tracks) for s in scans]
+    return tool, pick_tracks(scans, "keep which tracks")
+
+
+def make_batch(
+    dest: Destination,
+    names: dict[Path, str],
+    tracks: list[StripPlan],
+    sidecars: list[Companion],
+    originals: dict[Path, tuple[int, ...]],
+) -> Batch:
+    folder = dest.directories[-1]
+    plans = {plan.path: plan for plan in tracks}
+    groups = []
+    for video, stem in names.items():
+        group = [
+            Move(
+                video,
+                folder / (stem + video.suffix),
+                originals[video],
+                plans.get(video),
+            )
+        ]
+        for sidecar in sidecars:
+            if sidecar.video == video:
+                for path in sidecar.files:
+                    group.append(
+                        Move(
+                            path,
+                            folder / (stem + sidecar.tags + path.suffix),
+                            originals[path],
+                        )
+                    )
+        groups.append(group)
+    return Batch(dest.library, dest.directories, groups)
+
+
+def review(batch: Batch, source: Path, paths: list[Path]) -> bool:
+    console.print(escape(f"source {source}"))
+    for folder in batch.directories:
+        action = "reuse" if folder.is_dir() else "create"
+        console.print(escape(f"{action} {folder}"))
+    root = source if source.is_dir() else source.parent
+    moving = set()
+    outcomes = []
+    for group in batch.groups:
+        for move in group:
+            moving.add(move.source)
+            original = (
+                move.source.relative_to(root)
+                if move.source.is_relative_to(root)
+                else move.source
+            )
+            action = "remux" if move.tracks and move.tracks.changes_file else "move"
+            console.print(escape(f"{action} {original} → {move.target.name}"))
+            if move.tracks:
+                outcomes.append(move.tracks)
+    for plan, files in grouped_plans(outcomes):
+        console.print(escape(", ".join(p.name for p in files)))
+        for line in track_changes(plan):
+            console.print(escape(f"  {line}"))
+    for skipped in sorted(set(paths) - moving):
+        console.print(escape(f"skip {skipped}"))
+    console.print(
+        f"remove {len(moving)} originals after verifying each video and its selected companions"
+    )
+    try:
+        batch.check(batch.groups)
+    except (ValueError, OSError) as error:
+        print_error(f"conflict: {error}")
+        return False
+    return True
+
+
+def add_folder(
+    libraries: list[Library], known: dict[Path, tuple[int, ...]], inbox: Path
+) -> tuple[Path, list[Path]]:
+    folder = Path(ask_text("external track folder")).expanduser().absolute()
+    if (
+        inbox.resolve().is_relative_to(folder)
+        or not folder.is_dir()
+        or folder.resolve() != folder
+        or overlaps_library(folder, libraries)
+        or incomplete(folder)
+    ):
+        print_error("select one completed track folder outside all libraries")
+        return folder, []
+    paths = [
+        p
+        for p in scan_media_files(folder)
+        if p.suffix.lower() in TRACK_SUFFIXES and p not in known
+    ]
+    if paths:
+        console.print(
+            "check timing separately, tracks from other releases may be out of sync"
+        )
+    else:
+        console.print("no new tracks found")
+    return folder, paths
+
+
+def run(source: Path, libraries: list[Library], inbox: Path) -> int:
+    if overlaps_library(source, libraries):
+        raise ValueError("source and library overlap")
+    if incomplete(source):
+        raise ValueError(f"incomplete download: {source}")
+    videos, paths = discover(source)
+    root = source if source.is_dir() else source.parent
+    folders = {root: paths}
+    originals = {p: fingerprint(p) for p in videos + paths}
+    dest = choose_destination(libraries, source, videos)
+    section = "names"
+    names: dict[Path, str] = {}
+    tracks: list[StripPlan] = []
+    tool = ""
+    sidecars: list[Companion] = []
+    active: dict[Path, str] = {}
+    while True:
+        if section in ("destination", "names"):
+            if section == "destination":
+                dest = choose_destination(libraries, source, videos)
+            updated = video_names(dest, videos, names if section == "names" else {})
+            if updated.keys() != names.keys():
+                section = "tracks"
+            names = updated
+        if section == "tracks":
+            old = {plan.path: plan for plan in tracks}
+            tool, tracks = choose_tracks(names)
+            for index, plan in enumerate(tracks):
+                if previous := old.get(plan.path):
+                    kept = {t.track_id: t for t in previous.keep}
+                    tracks[index] = replace(
+                        plan, keep=tuple(kept.get(t.track_id, t) for t in plan.keep)
+                    )
+        previous_active = active
+        active = {
+            p: stem
+            for p, stem in names.items()
+            if p.suffix.lower() != ".mkv" or any(t.path == p for t in tracks)
+        }
+        if not active:
+            print_cancelled()
+            return 1
+        changed_videos = active.keys() != previous_active.keys()
+        if changed_videos:
+            section = "companions"
+        if section == "credits":
+            tracks = edit_credits(tracks)
+        elif section == "episode credits":
+            selected = searchable(
+                "which episode?", [Option(t, (t.path.name,)) for t in tracks]
+            )
+            tracks[tracks.index(selected)] = edit_credits([selected])[0]
+        elif section == "add track folder":
+            folder, extra = add_folder(libraries, originals, inbox)
+            if extra:
+                originals.update({p: fingerprint(p) for p in extra})
+                folders.setdefault(folder, []).extend(extra)
+                sidecars.extend(companions(extra, active, dest.season, folder))
+        elif section == "companions":
+            sidecars = [
+                c
+                for folder, files in folders.items()
+                for c in companions(
+                    files,
+                    active,
+                    dest.season,
+                    folder,
+                    None if changed_videos else sidecars,
+                )
+            ]
+        elif section == "matches":
+            sidecars = edit_matches(sidecars, active)
+        elif section == "external credits":
+            sidecars = edit_external(sidecars)
+        batch = make_batch(dest, active, tracks, sidecars, originals)
+        ready = review(batch, source, list(originals))
+        action = ask_text(
+            "e edit, d details, y apply, enter cancel", required=False
+        ).casefold()
+        section = ""
+        if action == "e":
+            sections = ["destination", "names", "companions", "add track folder"]
+            if sidecars:
+                sections.extend(["matches", "external credits"])
+            if tracks:
+                sections.extend(["tracks", "credits"])
+                if len(tracks) > 1:
+                    sections.append("episode credits")
+            section = choose_one(
+                "edit which section?", [Option(s, (s,)) for s in sections]
+            )
+        elif action == "d":
+            group = searchable(
+                "inspect video", [Option(g, (g[0].source.name,)) for g in batch.groups]
+            )
+            if plan := group[0].tracks:
+                for track in plan.tracks:
+                    console.print(escape(track_description(track)))
+        elif action in ("y", "yes") and ready:
+            apply(batch, tool)
+            return 0
+        else:
+            print_cancelled()
+            return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="prepare_media",
+        formatter_class=RichHelpFormatter,
+        description="move a completed movie or season to the library",
+    )
+    parser.add_argument(
+        "download", nargs="?", type=Path, help="one video or release directory"
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        inbox, libraries = settings()
+        return run(download(inbox, args.download), libraries, inbox)
+    except (OSError, ValueError, TypeError, MkvError, OrganizeMediaError) as error:
+        print_error(str(error))
+        return 1
+
+
+if __name__ == "__main__":
+    run_cli(main)

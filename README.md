@@ -142,3 +142,39 @@ bin/backup_system_state --machine arch-wsl-laptop
 The snapshot lives under `inventory/arch-wsl-laptop/`. The script collects account groups, pacman lists where available, and enabled units for each reachable systemd manager. A working collector with no items writes an empty file. An unavailable collector reports its status and leaves its last output in place. A collection error leaves the whole previous snapshot in place. Review the files before committing them.
 
 The original four lists are in `inventory/legacy/`. The manually maintained uBlock rules are in `manual/ublock-rules.txt`.
+
+## Prepare a completed download
+
+Run `prepare_media` on the media server, including over SSH. Check the server account's Python and imports with the bootstrap commands above. Run `command -v mkvmerge` for MKVs and check the mount and library paths below before the first move.
+
+```sh
+prepare_media                              # pick one download from ~/media
+prepare_media ~/media/"1917 (2019).mkv"     # pick a movie library and enter the movie details
+prepare_media ~/media/"Example season 1"   # create a show and its first season
+prepare_media ~/media/"Example season 2"   # pick an existing show, then add or reuse a season
+```
+
+Pick the feature or episodes and any external tracks. For a release numbered 101, 103, enter 1 as the first episode to get E01, E03. For MKVs, `all shown` keeps the displayed tracks and drops subtitles outside English, Japanese, Russian and Spanish. Use `e` to edit credits or names and `d` to inspect a video. Enter cancels the review. Press `y` only when the download has finished and you have stopped seeding.
+
+The server stages one video and its companions in a private folder on the library drive. It verifies the whole group before removing the originals. Both filesystems must support hard links. Each link stays on its own drive. If another process takes an original filename during recovery, the command prints the location of the saved original under `.recovery-*`. If a later group fails, completed groups stay in the library. Retry the remaining files with the same destination. Existing files block the move.
+
+The defaults below need no config file. To change them, edit `~/.config/prepare_media.toml`. Each supplied library table replaces that table's defaults. Set `inbox = "/media"` if the downloads are there. The picker checks only the configured inbox. Keep downloads outside the configured libraries. The command rejects common partial download markers, but it cannot check the torrent client’s live status.
+
+```toml
+inbox = "~/media"
+mount = "/mnt/hdd"
+
+[movies]
+"anime movies" = "/mnt/hdd/anime/movies"
+"animated movies" = "/mnt/hdd/animation/movie"
+"movies" = "/mnt/hdd/movies"
+
+[series]
+"anime series" = "/mnt/hdd/anime/series"
+"animated series" = "/mnt/hdd/animation/series"
+"tv shows" = "/mnt/hdd/tv shows"
+```
+
+Use `organize_media` for folders alone, `rename_episodes` for local renames and `mkv_strip_tracks` to replace MKVs in place. Only `mkv_extract_tracks` needs `mkvextract`. It writes tracks beside the donor and keeps the donor intact.
+
+To use those tracks in `prepare_media`, press `e` and choose `add track folder`. Check the proposed matches and use `matches` to correct them. Edit `external credits` separately from embedded MKV titles. The files stay separate, so check synchronization yourself before moving tracks from another release.
