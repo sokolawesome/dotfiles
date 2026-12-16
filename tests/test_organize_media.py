@@ -667,3 +667,17 @@ def test_guided_mode_asks_again_for_an_existing_season_id(
     assert code == 0
     assert "tvdb id 430001 is already used" in capsys.readouterr().out
     assert tree(show) == ["Season 01 [tvdbid-430001]", "Season 02 [tvdbid-430002]"]
+
+
+def test_different_titles_cannot_reuse_a_tvdb_id(tmp_path, monkeypatch, capsys):
+    original = tmp_path / "Original (2024) [tvdbid-42]"
+    original.mkdir()
+    answer(monkeypatch, "y")
+
+    code = organize_media.main(
+        ["-t", "movie", "-n", "Other", "-y", "2023", "-i", "042", str(tmp_path)]
+    )
+
+    assert code == 1
+    assert "already used" in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == [original]
