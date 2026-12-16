@@ -1,17 +1,20 @@
 """Probe MKV files, pick their audio and subtitle tracks by language, run mkvtoolnix."""
 
+import argparse
 import json
 import re
 import shutil
 import subprocess
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Protocol
 
 from rich.markup import escape
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
 from rich.table import Table
+from rich_argparse import RichHelpFormatter
 
 from _common import console, plain_table, plural, show_panel
 from _prompts import Option, choose_many
@@ -21,7 +24,7 @@ PROGRESS_LINE = re.compile(r"Progress:\s*(\d+)%")
 AUDIO = "audio"
 SUBTITLES = "subtitles"
 SELECTABLE_TYPES = (AUDIO, SUBTITLES)
-TOOL_FAILED = 2
+TOOL_WARNING = 1
 MEBIBYTE = 1024**2
 GIBIBYTE = 1024**3
 SUPPORTED_SUBTITLE_LANGUAGES = (
@@ -127,6 +130,30 @@ class Selection:
     names: frozenset[str] | None = None
 
 
+@dataclass(frozen=True)
+class TrackPicks:
+    scan: FileScan
+    tracks: tuple[Track, ...]
+    missing: tuple[Selection, ...]
+
+
+def mkv_parser(prog: str, description: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        formatter_class=RichHelpFormatter,
+        description=description,
+        epilog="pass mkv files or directories to scan, defaults to the current directory",
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        type=Path,
+        default=[Path(".")],
+        help="mkv files or directories to scan",
+    )
+    return parser
+
+
 def find_tool(name: str) -> str:
     found = shutil.which(name)
     if found is None:
@@ -139,13 +166,7 @@ def find_tool(name: str) -> str:
 def language_of(properties: dict) -> tuple[str, str]:
     ietf = (properties.get("language_ietf") or "").strip()
     full = (properties.get("language") or "").strip()
-    if not ietf and not full:
-        return ("und", "und")
-    if not full:
-        full = ietf
-    if not ietf:
-        ietf = full
-    return (full.lower(), ietf.lower())
+    return (full or ietf or "und").lower(), (ietf or full or "und").lower()
 
 
 def parse_tracks(payload: str) -> tuple[Track, ...]:
@@ -241,14 +262,6 @@ def matches_for(selection: Selection, scan: FileScan) -> list[Track]:
     ]
 
 
-def picked_for(selection: Selection, scan: FileScan) -> list[Track]:
-    return [
-        track
-        for track in matches_for(selection, scan)
-        if selection.names is None or track.name in selection.names
-    ]
-
-
 def presence_of(selection: Selection, scans: list[FileScan]) -> int:
     return sum(1 for scan in scans if matches_for(selection, scan))
 
@@ -322,35 +335,51 @@ def choose_interactively(
     ]
 
 
-def resolve_picks(
-    selections: list[Selection],
-    scan: FileScan,
-    ask: bool,
-) -> list[Track]:
-    chosen = []
+def select_tracks(paths: list[Path], mkvmerge: str, title: str) -> list[TrackPicks]:
+    movies = scan_files(paths)
+    if not movies:
+        raise MkvError("no .mkv files found")
+    scans = probe_all(movies, mkvmerge)
+    report_unreadable(scans)
+    readable = [scan for scan in scans if scan.readable]
+    if not readable:
+        raise MkvError("no readable .mkv files found")
+    union = union_of(readable)
+    if not union:
+        raise MkvError("no audio or supported subtitle tracks found")
+    selections = choose_interactively(title, readable, union)
+    if not selections:
+        console.print("[warning]nothing selected[/]")
+        return []
+    return [resolve_picks(selections, scan) for scan in readable]
+
+
+def resolve_picks(selections: list[Selection], scan: FileScan) -> TrackPicks:
+    chosen: dict[int, Track] = {}
+    missing = []
     for selection in selections:
-        picked = picked_for(selection, scan)
-        if picked or not ask:
-            chosen.extend(picked)
-        elif matches_for(selection, scan):
-            chosen.extend(pick_other_name(selection, scan))
-        else:
-            chosen.extend(pick_from_available(selection, scan))
-    unique = []
-    seen = set()
-    for track in chosen:
-        if track.track_id not in seen:
-            seen.add(track.track_id)
-            unique.append(track)
-    return unique
+        matches = matches_for(selection, scan)
+        picked = [
+            track
+            for track in matches
+            if selection.names is None or track.name in selection.names
+        ]
+        if not picked:
+            missing.append(selection)
+            if matches:
+                picked = pick_other_name(selection, scan, matches)
+            else:
+                picked = pick_from_available(selection, scan)
+        for track in picked:
+            chosen[track.track_id] = track
+    return TrackPicks(scan, tuple(chosen.values()), tuple(missing))
 
 
-def pick_other_name(selection: Selection, scan: FileScan) -> list[Track]:
+def pick_other_name(
+    selection: Selection, scan: FileScan, matches: list[Track]
+) -> list[Track]:
     names = ", ".join(sorted(name or "unnamed" for name in selection.names or ()))
-    options = [
-        Option(track, (track.label, track.format))
-        for track in matches_for(selection, scan)
-    ]
+    options = [Option(track, (track.label, track.format)) for track in matches]
     return choose_many(
         f"{scan.path.name}: no {names} in {selection.kind} {selection.language}, "
         "pick a replacement",
@@ -421,7 +450,9 @@ def run_with_progress(
             process.kill()
             process.wait()
             raise
-    if code >= TOOL_FAILED:
+    if code < 0:
+        return f"{Path(command[0]).name} killed by signal {-code}"
+    if code > TOOL_WARNING:
         return failure_reason(messages, code, Path(command[0]).name)
     return ""
 
@@ -435,6 +466,30 @@ def progress_bars() -> Progress:
         console=console,
         transient=True,
     )
+
+
+class HasPath(Protocol):
+    @property
+    def path(self) -> Path: ...
+
+
+def files_with_progress[T: HasPath](
+    plans: list[T], action: str
+) -> Iterator[tuple[T, Callable[[int], None]]]:
+    with progress_bars() as progress:
+        total = len(plans)
+        overall = progress.add_task(action, total=total) if total > 1 else None
+        for index, plan in enumerate(plans):
+            if overall is not None:
+                progress.update(overall, description=f"{index}/{total}")
+            task = progress.add_task(escape(plan.path.name), total=100)
+            yield (
+                plan,
+                lambda percent, task=task: progress.update(task, completed=percent),
+            )
+            progress.remove_task(task)
+            if overall is not None:
+                progress.advance(overall)
 
 
 def size_of(path: Path) -> int:

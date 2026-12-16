@@ -4,10 +4,13 @@ import subprocess
 
 import pytest
 
-needs_tools = pytest.mark.skipif(
-    shutil.which("mkvmerge") is None or shutil.which("ffmpeg") is None,
-    reason="mkvmerge and ffmpeg are needed to build real mkv files",
-)
+
+def needs(*programs):
+    missing = [name for name in programs if shutil.which(name) is None]
+    return pytest.mark.skipif(bool(missing), reason=f"missing {', '.join(missing)}")
+
+
+needs_tools = needs("mkvmerge", "ffmpeg")
 
 
 def make_mkv(path, audio, subtitles):
@@ -22,8 +25,8 @@ def make_mkv(path, audio, subtitles):
         "-i",
         "color=c=black:s=32x32:d=1",
     ]
-    for _ in audio:
-        command += ["-f", "lavfi", "-i", "sine=d=1"]
+    for index in range(len(audio)):
+        command += ["-f", "lavfi", "-i", f"sine=frequency={440 + 110 * index}:d=1"]
     for _ in subtitles:
         command += ["-i", str(subtitle_file)]
     for index in range(1 + len(audio) + len(subtitles)):
@@ -55,3 +58,22 @@ def tracks_in(path):
         for track in identified["tracks"]
         if track["type"] != "video"
     ]
+
+
+def stream_bytes(path, stream, format_name):
+    return subprocess.check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-map",
+            stream,
+            "-c",
+            "copy",
+            "-f",
+            format_name,
+            "-",
+        ]
+    )

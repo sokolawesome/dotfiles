@@ -1,7 +1,9 @@
+from pathlib import Path
+
 import pytest
 
 from conftest import answer, load_module
-from mkv_files import make_mkv, needs_tools, tracks_in
+from mkv_files import make_mkv, needs_tools, stream_bytes, tracks_in
 
 mkv = load_module("mkv_strip_tracks")
 
@@ -16,12 +18,14 @@ def notifications(monkeypatch):
 @needs_tools
 def test_keeps_only_the_picked_tracks(tmp_path, monkeypatch, capsys):
     movie = make_mkv(tmp_path / "a.mkv", audio=["eng", "jpn"], subtitles=["eng", "rus"])
+    video = stream_bytes(movie, "0:v:0", "h264")
     answer(monkeypatch, "1 3", "y")
 
     code = mkv.main([str(tmp_path)])
 
     out = capsys.readouterr().out
     assert code == 0
+    assert stream_bytes(movie, "0:v:0", "h264") == video != b""
     assert "done - 1 files stripped" in out
     assert tracks_in(movie) == [("audio", "eng", ""), ("subtitles", "eng", "")]
     assert [path.name for path in tmp_path.iterdir()] == ["a.mkv"]
@@ -194,6 +198,8 @@ def test_mkvmerge_warnings_still_replace_the_file(tmp_path):
     ok, _ = mkv.strip_one(mkv.FilePlan(movie, (missing_track,), ()), "mkvmerge")
 
     assert ok
+    assert tracks_in(movie) == []
+    assert stream_bytes(movie, "0:v:0", "h264")
     assert [path.name for path in tmp_path.iterdir()] == ["a.mkv"]
 
 
@@ -217,7 +223,7 @@ def test_ctrl_c_during_a_mux_removes_the_half_written_file(tmp_path, monkeypatch
 
     class Interrupted:
         def __init__(self, command, **kwargs):
-            (tmp_path / "a.stripping.mkv").write_text("half")
+            Path(command[command.index("-o") + 1]).write_text("half")
 
         def __enter__(self):
             return self
@@ -332,3 +338,42 @@ def test_the_result_table_marks_a_failed_file(capsys):
     assert "a.mkv 3.00 MiB 1.00 MiB 2.00 MiB" in rows
     assert "b.mkv 1.00 MiB failed" in rows
     assert "total 4.00 MiB 2.00 MiB 2.00 MiB" in rows
+
+
+@needs_tools
+def test_stripping_preserves_an_existing_file_with_the_old_temp_name(
+    tmp_path, monkeypatch
+):
+    movie = make_mkv(tmp_path / "a.mkv", audio=["eng", "jpn"], subtitles=[])
+    other = tmp_path / "a.stripping.mkv"
+    other.write_bytes(b"keep")
+    answer(monkeypatch, "1", "y")
+
+    code = mkv.main([str(movie)])
+
+    assert code == 0
+    assert other.read_bytes() == b"keep"
+    assert tracks_in(movie) == [("audio", "eng", "")]
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        ('printf partial > "$2"; kill -TERM $$', "signal"),
+        ("exit 0", "output"),
+        ('touch "$2"', "output"),
+    ],
+)
+def test_a_killed_mux_or_missing_output_keeps_the_original(tmp_path, action, reason):
+    movie = tmp_path / "a.mkv"
+    movie.write_bytes(b"original")
+    tool = tmp_path / "mkvmerge"
+    tool.write_text(f"#!/bin/sh\n{action}\n")
+    tool.chmod(0o700)
+
+    ok, error = mkv.strip_one(mkv.FilePlan(movie, (), ()), str(tool))
+
+    assert not ok
+    assert reason in error
+    assert movie.read_bytes() == b"original"
+    assert set(tmp_path.iterdir()) == {movie, tool}

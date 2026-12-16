@@ -1,9 +1,12 @@
+from pathlib import Path
+
 import pytest
 
 from conftest import answer, load_module
-from mkv_files import make_mkv, needs_tools
+from mkv_files import make_mkv, needs, stream_bytes
 
 mkv = load_module("mkv_extract_tracks")
+needs_tools = needs("mkvmerge", "mkvextract", "ffmpeg")
 
 
 @pytest.fixture(autouse=True)
@@ -25,11 +28,12 @@ def track(kind="subtitles", track_id=3, language="rus", name="", codec="S_TEXT/A
 def test_extracts_picked_tracks_next_to_the_mkv(
     tmp_path, monkeypatch, capsys, notifications
 ):
-    make_mkv(
+    movie = make_mkv(
         tmp_path / "Show 01.mkv",
         audio=["rus:AniLibria", "jpn"],
         subtitles=["rus:Crunchyroll", "eng"],
     )
+    audio = stream_bytes(movie, "0:a:0", "adts")
     answer(monkeypatch, "1 3", "", "y")
 
     code = mkv.main([str(tmp_path)])
@@ -40,6 +44,7 @@ def test_extracts_picked_tracks_next_to_the_mkv(
         "Show 01.rus.AniLibria.aac",
         "Show 01.rus.Crunchyroll.srt",
     ]
+    assert (tmp_path / "Show 01.rus.AniLibria.aac").read_bytes() == audio != b""
     assert (tmp_path / "Show 01.rus.Crunchyroll.srt").read_text().strip().endswith("hi")
     assert "done - 2 tracks extracted" in capsys.readouterr().out
     assert notifications[0].startswith("done - 2 tracks extracted, wrote ")
@@ -185,7 +190,7 @@ def test_ctrl_c_during_extraction_removes_the_half_written_files(tmp_path, monke
 
     class Interrupted:
         def __init__(self, command, **kwargs):
-            (plan.temp_dir / "a.rus.ass").write_text("half")
+            Path(command[-1].split(":", 1)[1]).write_text("half")
 
         def __enter__(self):
             return self
@@ -267,3 +272,94 @@ def test_the_result_table_marks_a_failed_file(tmp_path, capsys):
     assert "a.mkv 1 1.00 MiB" in rows
     assert "b.mkv failed" in rows
     assert "total 1 1.00 MiB" in rows
+
+
+@needs_tools
+def test_extraction_preserves_an_existing_folder_with_the_old_temp_name(
+    tmp_path, monkeypatch
+):
+    movie = make_mkv(tmp_path / "a.mkv", audio=[], subtitles=["eng"])
+    other = tmp_path / ".a.extracting" / "notes.txt"
+    other.parent.mkdir()
+    other.write_text("keep")
+    answer(monkeypatch, "1", "", "y")
+
+    code = mkv.main([str(movie)])
+
+    assert code == 0
+    assert other.read_text() == "keep"
+    assert (tmp_path / "a.eng.srt").read_text().strip().endswith("hi")
+
+
+@pytest.fixture
+def vobsub_extractor(tmp_path):
+    tool = tmp_path / "mkvextract"
+    tool.write_text(
+        '#!/bin/sh\nsub=${3#*:}\nprintf new > "$sub"\nprintf index > "${sub%.sub}.idx"\n'
+    )
+    tool.chmod(0o700)
+    return tool
+
+
+@pytest.mark.parametrize("name", ["a.rus.sub", "a.rus.idx"])
+def test_extraction_never_overwrites_unapproved_outputs(
+    tmp_path, name, vobsub_extractor
+):
+    movie = tmp_path / "a.mkv"
+    movie.write_bytes(b"movie")
+    subtitle = track(codec="S_VOBSUB")
+    plan = mkv.FilePlan(movie, (mkv.Output(subtitle, tmp_path / "a.rus.sub"),))
+    other = tmp_path / name
+    other.write_text("keep")
+
+    result = mkv.extract_one(plan, str(vobsub_extractor))
+
+    assert other.read_text() == "keep"
+    assert name in result.error
+    assert movie.read_bytes() == b"movie"
+    assert set(tmp_path.iterdir()) == {movie, vobsub_extractor, other}
+
+
+@needs_tools
+def test_skipping_an_existing_dangling_symlink_preserves_it(tmp_path, monkeypatch):
+    movie = make_mkv(tmp_path / "a.mkv", audio=[], subtitles=["eng"])
+    target = tmp_path / "a.eng.srt"
+    target.symlink_to("missing.srt")
+    answer(monkeypatch, "1", "", "1", "y")
+
+    code = mkv.main([str(movie)])
+
+    assert code == 0
+    assert target.readlink() == Path("missing.srt")
+
+
+@pytest.mark.parametrize("choice", ["skip", "overwrite"])
+def test_an_existing_vobsub_index_is_part_of_the_overwrite_decision(
+    tmp_path, monkeypatch, choice, vobsub_extractor
+):
+    movie = tmp_path / "a.mkv"
+    movie.write_bytes(b"movie")
+    index = tmp_path / "a.rus.idx"
+    index.write_bytes(b"old")
+    probe = tmp_path / "mkvmerge"
+    probe.write_text(
+        """#!/bin/sh
+echo '{"container":{"recognized":true},"tracks":[{"type":"subtitles","id":3,
+"properties":{"codec_id":"S_VOBSUB","language":"rus"}}]}'
+"""
+    )
+    probe.chmod(0o700)
+    monkeypatch.setenv("PATH", str(vobsub_extractor.parent))
+    answer(monkeypatch, "1", "", choice, "y")
+
+    code = mkv.main([str(movie)])
+
+    assert code == 0
+    assert movie.read_bytes() == b"movie"
+    subtitle = tmp_path / "a.rus.sub"
+    if choice == "skip":
+        assert not subtitle.exists()
+        assert index.read_bytes() == b"old"
+    else:
+        assert subtitle.read_bytes() == b"new"
+        assert index.read_bytes() == b"index"

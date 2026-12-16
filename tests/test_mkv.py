@@ -155,7 +155,7 @@ def test_failure_reason(messages, expected):
 
 
 def test_a_missing_tool_names_the_package(monkeypatch):
-    monkeypatch.setattr(mkv.shutil, "which", lambda name: None)
+    monkeypatch.setattr("shutil.which", lambda name: None)
 
     with pytest.raises(mkv.MkvError, match="mkvextract not found.*mkvtoolnix-cli"):
         mkv.find_tool("mkvextract")

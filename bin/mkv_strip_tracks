@@ -2,14 +2,13 @@
 """Strip audio and subtitle tracks from MKV files."""
 
 import argparse
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from rich.markup import escape
 from rich.table import Table
-from rich_argparse import RichHelpFormatter
 
 from _common import (
     console,
@@ -23,30 +22,22 @@ from _common import (
 )
 from _mkv import (
     AUDIO,
-    MKV_SUFFIX,
     SELECTABLE_TYPES,
     SUBTITLES,
-    FileScan,
     MkvError,
     Selection,
     Track,
-    choose_interactively,
     describe_missing,
+    files_with_progress,
     find_tool,
     format_size,
-    picked_for,
-    probe_all,
-    progress_bars,
-    report_unreadable,
-    resolve_picks,
+    mkv_parser,
     run_with_progress,
-    scan_files,
+    select_tracks,
     size_of,
-    union_of,
 )
 from _prompts import confirm
 
-TEMP_SUFFIX = ".stripping"
 MKVMERGE_FLAGS = {AUDIO: "--audio-tracks", SUBTITLES: "--subtitle-tracks"}
 MKVMERGE_DROP_FLAGS = {AUDIO: "--no-audio", SUBTITLES: "--no-subtitles"}
 
@@ -74,10 +65,6 @@ class FilePlan:
         return [track.track_id for track in self.keep if track.kind == kind]
 
     @property
-    def temp_path(self) -> Path:
-        return self.path.with_name(self.path.stem + TEMP_SUFFIX + MKV_SUFFIX)
-
-    @property
     def changes_file(self) -> bool:
         return any(
             set(self.ids_for(kind))
@@ -86,19 +73,8 @@ class FilePlan:
         )
 
 
-def build_plan(
-    scans: list[FileScan], selections: list[Selection], ask: bool
-) -> list[FilePlan]:
-    plans = []
-    for scan in scans:
-        keep = resolve_picks(selections, scan, ask)
-        missing = tuple(s for s in selections if not picked_for(s, scan))
-        plans.append(FilePlan(scan.path, tuple(keep), missing, scan.tracks))
-    return plans
-
-
-def strip_command(plan: FilePlan, mkvmerge: str) -> list[str]:
-    command = [mkvmerge, "-o", str(plan.temp_path)]
+def strip_command(plan: FilePlan, mkvmerge: str, output: Path) -> list[str]:
+    command = [mkvmerge, "-o", str(output)]
     for kind in SELECTABLE_TYPES:
         ids = plan.ids_for(kind)
         if ids:
@@ -112,20 +88,17 @@ def strip_command(plan: FilePlan, mkvmerge: str) -> list[str]:
 def strip_one(
     plan: FilePlan, mkvmerge: str, report: Callable[[int], object] | None = None
 ) -> tuple[bool, str]:
-    temp = plan.temp_path
     try:
-        failure = run_with_progress(strip_command(plan, mkvmerge), report)
+        with TemporaryDirectory(dir=plan.path.parent, prefix=".stripping-") as folder:
+            output = Path(folder) / "output.mkv"
+            failure = run_with_progress(strip_command(plan, mkvmerge, output), report)
+            if failure:
+                return False, failure
+            if not output.is_file() or not output.stat().st_size:
+                return False, "mkvmerge produced no usable output file"
+            output.replace(plan.path)
     except OSError as error:
         return False, str(error)
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise
-    if failure:
-        temp.unlink(missing_ok=True)
-        return False, failure
-    if not temp.is_file():
-        return False, "mkvmerge produced no output file"
-    os.replace(temp, plan.path)
     return True, ""
 
 
@@ -168,34 +141,13 @@ def build_plan_table(plans: list[FilePlan]) -> Table:
 
 def strip_all(plans: list[FilePlan], mkvmerge: str) -> list[StripResult]:
     results = []
-    with progress_bars() as progress:
-        overall = (
-            None
-            if len(plans) == 1
-            else progress.add_task("stripping", total=len(plans))
-        )
-        for index, plan in enumerate(plans, start=1):
-            if overall is not None:
-                progress.update(overall, description=f"{index - 1}/{len(plans)}")
-            task = progress.add_task(escape(plan.path.name), total=100)
-            before = size_of(plan.path)
-            ok, detail = strip_one(
-                plan,
-                mkvmerge,
-                lambda percent, task=task: progress.update(task, completed=percent),
-            )
-            progress.remove_task(task)
-            if not ok:
-                console.print(
-                    f"[failure]x[/] {escape(plan.path.name)}: {escape(detail)}"
-                )
-            results.append(
-                StripResult(
-                    plan.path, before, size_of(plan.path) if ok else before, detail
-                )
-            )
-            if overall is not None:
-                progress.advance(overall)
+    for plan, report in files_with_progress(plans, "stripping"):
+        before = size_of(plan.path)
+        ok, detail = strip_one(plan, mkvmerge, report)
+        if not ok:
+            console.print(f"[failure]x[/] {escape(plan.path.name)}: {escape(detail)}")
+        after = size_of(plan.path) if ok else before
+        results.append(StripResult(plan.path, before, after, detail))
     return results
 
 
@@ -232,20 +184,10 @@ def build_result_table(results: list[StripResult]) -> Table:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="mkv_strip_tracks",
-        formatter_class=RichHelpFormatter,
-        description="strip audio and subtitle tracks from mkv files, matching by language",
-        epilog="pass mkv files or directories to scan, defaults to the current directory",
+    return mkv_parser(
+        "mkv_strip_tracks",
+        "strip audio and subtitle tracks from mkv files, matching by language",
     )
-    parser.add_argument(
-        "paths",
-        nargs="*",
-        type=Path,
-        default=[Path(".")],
-        help="mkv files or directories to scan",
-    )
-    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -253,32 +195,17 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         mkvmerge = find_tool("mkvmerge")
-        paths = scan_files(args.paths)
+        picks = select_tracks(args.paths, mkvmerge, "keep which tracks")
     except MkvError as error:
         print_error(str(error))
         return 1
-
-    if not paths:
-        print_error("no .mkv files found")
-        return 1
-
-    scans = probe_all(paths, mkvmerge)
-    report_unreadable(scans)
-    readable = [scan for scan in scans if scan.readable]
-    if not readable:
-        return 1
-
-    union = union_of(readable)
-    if not union:
-        print_error("no audio or supported subtitle tracks found")
-        return 1
-
-    selections = choose_interactively("keep which tracks", readable, union)
-    if not selections:
-        console.print("[warning]nothing selected[/]")
+    if not picks:
         return 0
 
-    plans = build_plan(readable, selections, True)
+    plans = [
+        FilePlan(pick.scan.path, pick.tracks, pick.missing, pick.scan.tracks)
+        for pick in picks
+    ]
     show_panel(build_plan_table(plans), "plan")
 
     changing = [plan for plan in plans if plan.changes_file]
