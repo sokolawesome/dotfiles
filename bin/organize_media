@@ -56,19 +56,16 @@ class ShowFolder(NamedTuple):
     tvdb_id: str
 
 
-@dataclass(frozen=True)
-class SeasonPlan:
+class SeasonFolder(NamedTuple):
+    path: Path
     number: str
-    directory: Path
+    tvdb_id: str
 
 
 @dataclass(frozen=True)
 class ShowPlan:
     main_directory: Path
-    seasons: tuple[SeasonPlan, ...]
-
-    def directories(self) -> list[Path]:
-        return [self.main_directory, *(season.directory for season in self.seasons)]
+    seasons: tuple[Path, ...] = ()
 
 
 def pad_season(value: int) -> str:
@@ -112,10 +109,15 @@ def check_year(year: str) -> None:
         raise OrganizeMediaError(f"year must be between {EARLIEST_YEAR} and {latest}")
 
 
+def id_taken(tvdb_id: str, taken: list[str]) -> bool:
+    number = tvdb_id.lstrip("0")
+    return any(number == other.lstrip("0") for other in taken)
+
+
 def check_tvdb_id(tvdb_id: str, taken: list[str]) -> None:
     if not TVDB_ID.fullmatch(tvdb_id):
         raise OrganizeMediaError(f"tvdb id must be a number, got '{tvdb_id}'")
-    if tvdb_id in taken:
+    if id_taken(tvdb_id, taken):
         raise OrganizeMediaError(f"tvdb id {tvdb_id} is already used")
 
 
@@ -142,67 +144,49 @@ def parse_ids(id_string: str) -> list[str]:
     return ids
 
 
-def parse_tvdb_ids(
-    id_string: str, content_type: str, seasons: list[str]
-) -> tuple[str, list[str]]:
-    ids = parse_ids(id_string)
-    if not ids:
-        raise OrganizeMediaError("tvdb id is empty")
-    if content_type == MOVIE:
-        if len(ids) != 1:
-            raise OrganizeMediaError(f"a movie takes one tvdb id, got {len(ids)}")
-        return ids[0], []
-    season_ids = ids[1:]
-    if len(season_ids) != len(seasons):
-        raise OrganizeMediaError(
-            f"{len(season_ids)} season ids given but {len(seasons)} seasons requested, "
-            "pass the show id first, then one id per season"
-        )
-    return ids[0], season_ids
-
-
 def main_directory_for(root: Path, title: str, year: str, tvdb_id: str) -> Path:
     return root / f"{title} ({year}) [tvdbid-{tvdb_id}]"
 
 
-def season_directory_for(main_directory: Path, season: str, tvdb_id: str) -> Path:
-    return main_directory / f"Season {season} [tvdbid-{tvdb_id}]"
-
-
-def existing_seasons(main_directory: Path) -> dict[str, Path]:
-    if not main_directory.is_dir():
-        return {}
-    found = {}
-    for child in sorted(main_directory.iterdir()):
-        match = SEASON_FOLDER.match(child.name)
-        if match and child.is_dir():
-            found[pad_season(int(match["number"]))] = child
+def existing_seasons(main_directory: Path) -> list[SeasonFolder]:
+    found = []
+    if main_directory.is_dir():
+        for child in sorted(main_directory.iterdir()):
+            match = SEASON_FOLDER.match(child.name)
+            if match and child.is_dir():
+                number = pad_season(int(match["number"]))
+                found.append(SeasonFolder(child, number, match["id"]))
     return found
 
 
-def check_new_seasons(main_directory: Path, spec: str) -> None:
-    existing = existing_seasons(main_directory)
-    for season in parse_season_range(spec):
-        if season in existing:
+def check_season_number(
+    existing: list[SeasonFolder], number: str, target: Path | None = None
+) -> None:
+    for folder in existing:
+        if folder.number == number and folder.path != target:
             raise OrganizeMediaError(
-                f"season {season} already exists as '{existing[season].name}'"
+                f"season {number} already exists as '{folder.path.name}'"
             )
 
 
 def plan_seasons(
     main_directory: Path, seasons: list[str], season_ids: list[str]
-) -> tuple[SeasonPlan, ...]:
+) -> ShowPlan:
+    if len(season_ids) != len(seasons):
+        raise OrganizeMediaError(
+            f"{len(season_ids)} season ids given but {len(seasons)} seasons requested, "
+            "every season needs its own tvdb id"
+        )
     existing = existing_seasons(main_directory)
-    plans = []
-    for season, season_id in zip(seasons, season_ids):
-        directory = season_directory_for(main_directory, season, season_id)
-        present = existing.get(season)
-        if present and present != directory:
-            raise OrganizeMediaError(
-                f"season {season} already exists as '{present.name}'"
-            )
-        plans.append(SeasonPlan(season, directory))
-    return tuple(plans)
+    folders = []
+    for number, tvdb_id in zip(seasons, season_ids):
+        target = main_directory / f"Season {number} [tvdbid-{tvdb_id}]"
+        check_season_number(existing, number, target)
+        check_tvdb_id(
+            tvdb_id, [folder.tvdb_id for folder in existing if folder.path != target]
+        )
+        folders.append(target)
+    return ShowPlan(main_directory, tuple(folders))
 
 
 def check_no_twin(root: Path, title: str, year: str, tvdb_id: str) -> None:
@@ -235,11 +219,17 @@ def build_show_plan(
     check_title(title)
     check_year(year)
 
-    seasons = parse_season_range(season_spec) if content_type == SHOW else []
-    show_id, season_ids = parse_tvdb_ids(id_string, content_type, seasons)
+    ids = parse_ids(id_string)
+    if not ids:
+        raise OrganizeMediaError("tvdb id is empty")
+    if content_type == MOVIE and len(ids) != 1:
+        raise OrganizeMediaError(f"a movie takes one tvdb id, got {len(ids)}")
+    show_id, *season_ids = ids
     check_no_twin(root, title, year, show_id)
     main_directory = main_directory_for(root, title, year, show_id)
-    return ShowPlan(main_directory, plan_seasons(main_directory, seasons, season_ids))
+    if content_type == MOVIE:
+        return ShowPlan(main_directory)
+    return plan_seasons(main_directory, parse_season_range(season_spec), season_ids)
 
 
 def show_folder_at(path: Path) -> ShowFolder | None:
@@ -311,18 +301,13 @@ def build_add_season_plan(
 ) -> ShowPlan:
     seasons = parse_season_range(season_spec)
     season_ids = parse_ids(id_string)
-    if show.tvdb_id in season_ids:
+    if id_taken(show.tvdb_id, season_ids):
         raise OrganizeMediaError(f"tvdb id {show.tvdb_id} is the show's own id")
-    if len(season_ids) != len(seasons):
-        raise OrganizeMediaError(
-            f"{len(season_ids)} season ids given but {len(seasons)} seasons requested, "
-            "every season needs its own tvdb id"
-        )
-    return ShowPlan(show.path, plan_seasons(show.path, seasons, season_ids))
+    return plan_seasons(show.path, seasons, season_ids)
 
 
 def create_directories(plan: ShowPlan) -> None:
-    for directory in plan.directories():
+    for directory in (plan.main_directory, *plan.seasons):
         shown = escape(str(directory))
         if directory.is_dir():
             console.print(f"[warning]· exists[/] {shown}")
@@ -334,10 +319,10 @@ def create_directories(plan: ShowPlan) -> None:
 def show_plan(plan: ShowPlan) -> None:
     tree = Tree(f"[bold]{escape(plan.main_directory.name)}[/]")
     for season in plan.seasons:
-        exists = season.directory.is_dir()
+        exists = season.is_dir()
         style = "warning" if exists else PLAIN
         marker = "·" if exists else "+"
-        tree.add(f"[{style}]{marker} {escape(season.directory.name)}[/]")
+        tree.add(f"[{style}]{marker} {escape(season.name)}[/]")
     show_panel(tree, "plan")
 
 
@@ -355,24 +340,27 @@ def ask_mode() -> str:
     return choose_one("what to create", [Option(mode, (mode,)) for mode in MODES])
 
 
-def ask_season_spec(main_directory: Path) -> str:
-    return ask_text(
-        "seasons, number or range like 1-3",
-        check=problem_from(lambda spec: check_new_seasons(main_directory, spec)),
+def ask_seasons(main_directory: Path, show_id: str) -> ShowPlan:
+    existing = existing_seasons(main_directory)
+
+    def check_range(spec: str) -> None:
+        for number in parse_season_range(spec):
+            check_season_number(existing, number)
+
+    spec = ask_text(
+        "seasons, number or range like 1-3", check=problem_from(check_range)
     )
-
-
-def ask_tvdb_id(question: str, taken: list[str]) -> str:
-    return ask_text(
-        question, check=problem_from(lambda answer: check_tvdb_id(answer, taken))
-    )
-
-
-def ask_season_ids(seasons: list[str], taken: list[str]) -> list[str]:
-    ids: list[str] = []
-    for season in seasons:
-        ids.append(ask_tvdb_id(f"tvdb id for season {season}", [*taken, *ids]))
-    return ids
+    seasons = parse_season_range(spec)
+    taken = [show_id, *(folder.tvdb_id for folder in existing)]
+    ids = []
+    for number in seasons:
+        tvdb_id = ask_text(
+            f"tvdb id for season {number}",
+            check=problem_from(lambda value: check_tvdb_id(value, taken)),
+        )
+        taken.append(tvdb_id)
+        ids.append(tvdb_id)
+    return plan_seasons(main_directory, seasons, ids)
 
 
 def ask_title_id(root: Path, title: str, year: str) -> str:
@@ -432,28 +420,14 @@ def run_guided(root: Path) -> int:
 
     if mode == ADD_SEASON:
         show = ask_show(root)
-        season_spec = ask_season_spec(show.path)
-        season_ids = ask_season_ids(parse_season_range(season_spec), [show.tvdb_id])
-        return confirm_and_create(
-            build_add_season_plan(show, season_spec, ",".join(season_ids))
-        )
+        return confirm_and_create(ask_seasons(show.path, show.tvdb_id))
 
     title = ask_text("title", check=problem_from(check_title))
     year = ask_text("year", check=problem_from(check_year))
     show_id = ask_title_id(root, title, year)
-
-    if mode == MOVIE:
-        return confirm_and_create(
-            build_show_plan(root, MOVIE, title, year, show_id, "")
-        )
-
-    season_spec = ask_season_spec(main_directory_for(root, title, year, show_id))
-    season_ids = ask_season_ids(parse_season_range(season_spec), [show_id])
-    return confirm_and_create(
-        build_show_plan(
-            root, SHOW, title, year, ",".join([show_id, *season_ids]), season_spec
-        )
-    )
+    directory = main_directory_for(root, title, year, show_id)
+    plan = ShowPlan(directory) if mode == MOVIE else ask_seasons(directory, show_id)
+    return confirm_and_create(plan)
 
 
 def build_parser() -> argparse.ArgumentParser:

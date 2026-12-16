@@ -626,3 +626,44 @@ def test_guided_add_season_asks_again_for_a_season_that_exists(
     assert code == 0
     assert "season 01 already exists" in capsys.readouterr().out
     assert (show / "Season 02 [tvdbid-430002]").is_dir()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--add-season", "-i", "430002,430001"],
+        ["--add-season", "-i", "430002,0430001"],
+        ["-t", "show", "-n", "Blue Box", "-y", "2024", "-i", "429934,430002,430001"],
+    ],
+)
+def test_reusing_an_existing_season_id_rejects_the_whole_batch(
+    tmp_path, monkeypatch, capsys, arguments
+):
+    season = tmp_path / BLUE_BOX / "Season 01 [tvdbid-430001]"
+    season.mkdir(parents=True)
+    (season / "S01E01.mkv").write_text("keep")
+    answer(monkeypatch, "y")
+
+    code = organize_media.main([*arguments, "-s", "2-3", str(tmp_path)])
+
+    assert code == 1
+    assert "is already used" in capsys.readouterr().out
+    assert list(season.parent.iterdir()) == [season]
+    assert (season / "S01E01.mkv").read_text() == "keep"
+
+
+@pytest.mark.parametrize(
+    "answers", [("add season",), ("show", "Blue Box", "2024", "429934")]
+)
+def test_guided_mode_asks_again_for_an_existing_season_id(
+    tmp_path, monkeypatch, capsys, answers
+):
+    show = tmp_path / BLUE_BOX
+    (show / "Season 01 [tvdbid-430001]").mkdir(parents=True)
+    answer(monkeypatch, *answers, "2", "430001", "430002", "y")
+
+    code = organize_media.main([str(tmp_path)])
+
+    assert code == 0
+    assert "tvdb id 430001 is already used" in capsys.readouterr().out
+    assert tree(show) == ["Season 01 [tvdbid-430001]", "Season 02 [tvdbid-430002]"]
