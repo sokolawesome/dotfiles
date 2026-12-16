@@ -2,12 +2,10 @@
 """Save installed packages, user groups and enabled services into the dotfiles repo."""
 
 import argparse
-import fcntl
 import os
 import re
 import shutil
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -23,6 +21,7 @@ from _common import (
     run_cli,
     show_panel,
 )
+from _dotfiles import add_dotfiles_argument, locked_directory, write_atomically
 
 
 class Outcome(Enum):
@@ -170,20 +169,6 @@ def changed_lines(new: str, old: str) -> tuple[tuple[str, ...], tuple[str, ...]]
     return tuple(sorted(after - before)), tuple(sorted(before - after))
 
 
-def write_atomically(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w", dir=path.parent, delete=False, prefix=f".{path.name}.", suffix=".tmp"
-    ) as file:
-        temporary = Path(file.name)
-        try:
-            file.write(content)
-            file.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
 def apply(artifact: Artifact) -> Result:
     if artifact.unavailable:
         return Result(Outcome.UNAVAILABLE, reason=artifact.unavailable)
@@ -254,15 +239,11 @@ def show_changes(rows: list[tuple[Artifact, Result]]) -> None:
 
 
 def backup(source: Path, machine: str | None) -> int:
-    directory = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX)
+    with locked_directory(source):
         target = inventory_path(source, machine)
         with console.status("reading system state"):
             artifacts = collect(target)
         rows = [(artifact, apply(artifact)) for artifact in artifacts]
-    finally:
-        os.close(directory)
 
     failures = sum(1 for _, result in rows if result.outcome is Outcome.FAILED)
 
@@ -300,14 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=RichHelpFormatter,
         description="save installed packages, user groups and enabled services into the dotfiles repo",
     )
-    parser.add_argument(
-        "--dotfiles",
-        type=Path,
-        default=Path(
-            os.environ.get("DOTFILES_PATH", Path(__file__).resolve().parents[1])
-        ),
-        help="dotfiles repo root, defaults to DOTFILES_PATH or the parent of this script",
-    )
+    add_dotfiles_argument(parser)
     parser.add_argument(
         "--machine",
         metavar="id",

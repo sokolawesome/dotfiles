@@ -2,7 +2,6 @@
 """Stow, unstow or restow the dotfiles packages with gnu stow."""
 
 import argparse
-import fcntl
 import json
 import os
 import platform
@@ -18,6 +17,7 @@ from rich.markup import escape
 from rich_argparse import RichHelpFormatter
 
 from _common import console, print_error, run_cli
+from _dotfiles import add_dotfiles_argument, locked_directory, write_atomically
 from _prompts import Option, choose_many
 
 PLATFORMS = ("arch", "macos")
@@ -264,15 +264,7 @@ def save_record(path: Path, source: Path, name: str, packages: tuple[str, ...]) 
     )
     if path.is_file() and path.read_text() == content:
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
-        temporary = Path(file.name)
-        try:
-            file.write(content)
-            file.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    write_atomically(path, content)
 
 
 def package_paths(packages: list[Package], scratch: Path) -> dict[Path, Package]:
@@ -371,17 +363,19 @@ def plan_groups(
     desired: list[Package], retired: list[Package], restow: bool
 ) -> list[StowGroup]:
     groups: dict[tuple[Path, Path, Path | None], StowGroup] = {}
-    for package in [*retired, *desired]:
-        groups.setdefault(
-            (package.root, package.target, package.folding_root),
-            StowGroup(package.root, package.target, [], [], package.folding_root),
-        )
+
+    def group_for(package: Package) -> StowGroup:
+        key = package.root, package.target, package.folding_root
+        if key not in groups:
+            groups[key] = StowGroup(
+                package.root, package.target, [], [], package.folding_root
+            )
+        return groups[key]
+
     for package in retired:
-        groups[package.root, package.target, package.folding_root].remove.append(
-            package.name
-        )
+        group_for(package).remove.append(package.name)
     for package in desired:
-        group = groups[package.root, package.target, package.folding_root]
+        group = group_for(package)
         group.install.append(package.name)
         if restow:
             group.remove.append(package.name)
@@ -414,7 +408,17 @@ def preview_groups(groups: list[StowGroup], scratch: Path, verbose: bool) -> Non
                 console.print(escape("\n".join(lines)))
 
 
-def deploy_profile(args: argparse.Namespace, source: Path, home: Path) -> None:
+@dataclass(frozen=True)
+class Deployment:
+    name: str
+    groups: list[StowGroup]
+    skill_upgrades: dict[Path, Package]
+    installed_after: tuple[str, ...] | None
+
+
+def preview_profile(
+    args: argparse.Namespace, source: Path, home: Path, scratch: Path
+) -> Deployment:
     path = home / PROFILE_RECORD
     check_directories(home, path.parent)
     active, installed = read_record(path, source)
@@ -455,50 +459,58 @@ def deploy_profile(args: argparse.Namespace, source: Path, home: Path) -> None:
             f"{status} {package.name}: {escape(str(package.source))} → {escape(str(package.target))}"
         )
 
-    with tempfile.TemporaryDirectory(prefix="manage_df-") as temporary:
-        scratch = Path(temporary).resolve()
-        skill_upgrades = validate_destinations(
-            home, package_paths(desired, scratch), package_paths(retired, scratch)
-        )
-        preview_groups(groups, scratch, args.dry_run or args.verbose)
-        for directory in sorted(skill_upgrades):
-            console.print(f"upgrade skill directory: {escape(str(directory))}")
-        if args.dry_run:
-            return
+    skill_upgrades = validate_destinations(
+        home, package_paths(desired, scratch), package_paths(retired, scratch)
+    )
+    preview_groups(groups, scratch, args.dry_run or args.verbose)
+    for directory in sorted(skill_upgrades):
+        console.print(f"upgrade skill directory: {escape(str(directory))}")
+    installed_after = selection.installed_after
+    if deleting and not installed_after:
+        installed_after = None
+    return Deployment(profile.name, groups, skill_upgrades, installed_after)
 
-        completed = []
-        try:
-            for directory, package in sorted(skill_upgrades.items()):
-                upgrade_skill_directory(package, directory)
-            for group in groups:
-                if group.install:
-                    # keep the shared skills root open for both managed and local skills
-                    group.target_directory.mkdir(parents=True, exist_ok=True)
-                if group.target_directory.is_dir():
-                    output = group.run(scratch, simulate=False, target=group.target)
-                    if output and args.verbose:
-                        console.print(escape(output))
-                completed.extend(dict.fromkeys([*group.remove, *group.install]))
-            if deleting and not selection.installed_after:
-                path.unlink(missing_ok=True)
-            else:
-                save_record(path, source, profile.name, selection.installed_after)
-        except (ManageError, OSError):
-            console.print(
-                f"[warning]completed packages: {', '.join(completed) or 'none'}[/]"
-            )
-            console.print("[warning]fix the error and retry the same command[/]")
-            raise
+
+def apply_profile(
+    plan: Deployment, source: Path, home: Path, scratch: Path, verbose: bool
+) -> None:
+    path = home / PROFILE_RECORD
+    completed = []
+    try:
+        for directory, package in sorted(plan.skill_upgrades.items()):
+            upgrade_skill_directory(package, directory)
+        for group in plan.groups:
+            if group.install:
+                # keep the shared skills root open for both managed and local skills
+                group.target_directory.mkdir(parents=True, exist_ok=True)
+            if group.target_directory.is_dir():
+                output = group.run(scratch, simulate=False, target=group.target)
+                if output and verbose:
+                    console.print(escape(output))
+            completed.extend(dict.fromkeys([*group.remove, *group.install]))
+        if plan.installed_after is None:
+            path.unlink(missing_ok=True)
+        else:
+            save_record(path, source, plan.name, plan.installed_after)
+    except (ManageError, OSError):
+        console.print(
+            f"[warning]completed packages: {', '.join(completed) or 'none'}[/]"
+        )
+        console.print("[warning]fix the error and retry the same command[/]")
+        raise
 
 
 def run_profile(args: argparse.Namespace, source: Path) -> int:
     home = Path.home().resolve()
-    directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_SH if args.dry_run else fcntl.LOCK_EX)
-        deploy_profile(args, source.resolve(), home)
-    finally:
-        os.close(directory)
+    source = source.resolve()
+    with (
+        locked_directory(home, shared=args.dry_run),
+        tempfile.TemporaryDirectory(prefix="manage_df-") as temporary,
+    ):
+        scratch = Path(temporary).resolve()
+        plan = preview_profile(args, source, home, scratch)
+        if not args.dry_run:
+            apply_profile(plan, source, home, scratch, args.verbose)
     return 0
 
 
@@ -557,14 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-v", "--verbose", action="store_true", help="show stow's own output"
     )
-    parser.add_argument(
-        "--dotfiles",
-        type=Path,
-        default=Path(
-            os.environ.get("DOTFILES_PATH", Path(__file__).resolve().parents[1])
-        ),
-        help="dotfiles repo root, defaults to DOTFILES_PATH or the parent of this script",
-    )
+    add_dotfiles_argument(parser)
     return parser
 
 
